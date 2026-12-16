@@ -8,12 +8,15 @@ Two threads:
 """
 import threading, time, serial
 from collections import deque
-from heart import Heart, SCENARIOS
+from heart import Heart, Outcomes, SCENARIOS
 
 
 class Session:
     def __init__(self, port="/dev/ttyACM0", scenario="brady", seed=None):
-        self.ser = serial.Serial(port, 921600, timeout=0.01)
+        try:   # exclusive: a second monitor on the same board would mix two hearts' beats
+            self.ser = serial.Serial(port, 921600, timeout=0.01, exclusive=True)
+        except serial.SerialException as e:
+            raise SystemExit(f"{port} is busy (another monitor or test is using the board): {e}")
         # Drop anything the ST-LINK buffered from an earlier session, so old
         # pace markers are not applied to this new heart.
         end = time.time() + 0.3
@@ -25,6 +28,9 @@ class Session:
         self.wlock = threading.Lock()
         self.heart = Heart(SCENARIOS[scenario], 0.0, seed=seed)
         self.markers = []          # (host_t, kind, board_t_us, extra_us)
+        self.sent = deque(maxlen=200)     # (host_t, 'A' | 'V') heartbeats sent to the board
+        self.boot_t = 0.0          # host time of the board's last boot message
+        self.counts_since = 0.0    # host time the outcome counters were last cleared
         self.pace_results = []     # (host_t, 'capture' | 'R-on-T' | 'no-capture')
         self.stats = {}            # latest T line from the board
         self.info = []             # I / R / W / F lines
@@ -51,7 +57,9 @@ class Session:
     def _heart_loop(self):
         while self.running:
             with self.lock:
-                sends = self.heart.step(self.now())
+                now = self.now()
+                sends = self.heart.step(now)
+                self.sent.extend((now, ch) for ch in sends)
             if sends:
                 self._write("".join(sends).encode())
             time.sleep(0.0002)
@@ -134,6 +142,10 @@ class Session:
         elif p[0] in ("I", "R", "W", "F"):
             with self.lock:
                 self.info.append((t, line))
+                if line.startswith("I hello"):
+                    # The board rebooted: its clock restarts at 0, so old board times no longer line up.
+                    self.trace.clear(); self._wrap = 0; self._last_raw = None
+                    self.board_sync = None; self.boot_t = t
 
     def cmd(self, c, wait=1.0):
         with self.lock:
@@ -147,6 +159,13 @@ class Session:
                 return new[0]
             time.sleep(0.005)
         return None
+
+    def reset_counts(self):
+        """Start a fresh experiment: clear the heart's verdicts and the board's timing stats."""
+        with self.lock:
+            self.heart.out = Outcomes()
+            self.counts_since = self.now()
+        self._write(b"#reset\n")
 
     def set_scenario(self, name):
         with self.lock:
@@ -164,7 +183,8 @@ class Session:
                                       r_on_t=o.r_on_t, pauses=o.pauses, av_synced=o.av_synced, atrial_paced=o.atrial_paced,
                                       longest_gap=o.longest_gap_s),
                         events=list(o.events[-50:]), info=list(self.info[-20:]),
-                        all_info=list(self.info), stack_min=dict(self.stack_min))
+                        all_info=list(self.info), stack_min=dict(self.stack_min),
+                        sent=list(self.sent), counts_since=self.counts_since, boot_t=self.boot_t)
 
     def close(self):
         self.running = False

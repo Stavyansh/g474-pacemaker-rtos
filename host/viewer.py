@@ -1,8 +1,13 @@
-"""Live pacemaker monitor: simulated heart <-> STM32 pacemaker, drawn as an ECG.
+"""Live pacemaker monitor: simulated heart <-> STM32 pacemaker.
 
-  host/.venv/bin/python host/viewer.py [--port /dev/ttyACM0] [--scenario brady]
+Written for someone who has never seen a pacemaker: a plain verdict at the
+top, a checklist that says why, the ECG with what this patient needs, and a
+live diagram of how a heartbeat travels through the board (FreeRTOS tasks or
+super-loop steps, from the board's own trace).
+
+  host/.venv/bin/python host/viewer.py [--port /dev/ttyACM0] [--scenario block]
 """
-import argparse, sys
+import argparse, math, os, sys
 import numpy as np
 import pyqtgraph as pg
 from PyQt5 import QtCore, QtWidgets, QtGui
@@ -12,346 +17,985 @@ from ecg import ecg
 
 WINDOW_S = 8.0
 FS = 250
+LATE_LIMIT_US = 1000          # a pulse more than 1 ms late counts as late
+NOTICE_LIMIT_US = 1000        # a heartbeat noticed more than 1 ms late counts as slow
 
-GREEN, RED, BLUE, GREY, YELLOW = "#3ddc84", "#ff4d4d", "#4da6ff", "#888888", "#ffcc33"
-ORANGE, PURPLE = "#ff9f40", "#c38bff"
+# Graphite ramp: the chrome stays grey so the traces carry the colour.
+DEEP, BG, CARD, RAISED = "#0f0f10", "#141415", "#19191b", "#232325"
+TXT, TXT2, MUTED = "#ededed", "#a1a1a6", "#85858b"
+HAIR = "rgba(237,237,237,0.08)"
+ECG = "#4cc38a"                      # the heart: trace, heart rate, "OK"
+PACE, APACE = "#5eb1ef", "#a5d3f6"   # the pacemaker: pulses and the pacing task
+ALARM, WARN = "#e5484d", "#f0b04a"   # only when something is wrong
+TASK, IDLE_C, LINE = "#6e6e74", "#38383c", "#4a4a4f"
+UI_FONT, MONO = "Ubuntu Sans", "Ubuntu Sans Mono"
 
+# What the CPU does, in words. Board task names and super-loop steps map onto the same rows.
+ROWS = ["Pacing", "Analysis", "ECG download", "Telemetry", "Commands", "Watchdog check", "Waiting"]
+TASK_ROW = {"pace": "Pacing", "diag": "Analysis", "upload": "ECG download", "telem": "Telemetry",
+            "prog": "Commands", "monitor": "Watchdog check", "IDLE": "Waiting", "loop": "Waiting"}
+STEP_ROW = {240: "Waiting", 241: "Pacing", 242: "Telemetry", 243: "Analysis", 244: "ECG download", 245: "Commands"}
+
+PATIENT = {
+    "normal": "Healthy heart beating 75 times a minute.",
+    "brady": "Slow heart: it beats only 40 times a minute.",
+    "arrest": "The heart's own timer sometimes stops for a few seconds.",
+    "block": "Complete heart block: the top chambers beat, but the signal never reaches the pumping "
+             "chambers. On their own they manage only 25 beats a minute.",
+    "fast": "Healthy heart during exercise, 110 beats a minute.",
+    "block_ex": "Heart block during exercise: the top chambers speed up to 110, the pumping chambers can't follow.",
+    "block_tachy": "Heart block with the top chambers racing at 150 a minute.",
+}
+
+MODES = [
+    ("vvi", "VVI: fill in missed beats", "One wire, to the pumping chamber. Sends a pulse whenever a beat is late."),
+    ("ddd", "DDD: follow the top chambers", "Two wires. Copies the top chambers' rhythm down to the pumping chambers."),
+    ("voo", "VOO: fixed rate, ignores heart", "Test mode: pulses on a fixed clock even if the heart beats. "
+                                              "Can hit the heart at a dangerous moment."),
+    ("off", "Off", "The pacemaker does nothing."),
+]
+
+
+def expectation(scn, mode, lrl, magnet):
+    """What a working pacemaker should do for this patient, in one sentence."""
+    if mode == "off":
+        return "Pacemaker is off: nothing protects this heart."
+    if magnet or mode == "voo":
+        return "Fixed-rate test: pulses on a clock even when the heart beats. Expect wasted or badly timed pulses."
+    if scn in ("normal", "fast"):
+        return "Expected: no blue pulses. The heart is fine, so the pacemaker should stay quiet."
+    if scn == "brady":
+        return (f"Expected: a pulse whenever the heart is slower than {lrl} a minute." if mode == "vvi" else
+                "Expected: pulses to the top chambers only; the heart's own wiring carries each beat down.")
+    if scn == "arrest":
+        return "Expected: pulses only during the gaps, nothing while the heart beats on its own."
+    if mode == "ddd":
+        return {"block": "Expected: a pulse 0.18 s after every top-chamber beat, so the rate follows them (80 a minute).",
+                "block_ex": "Expected: pulses follow the top chambers up to 110 a minute.",
+                "block_tachy": "Expected: follows the top chambers up to the 120 a minute safety limit, then skips some."}[scn]
+    return f"Expected: a pulse every {60 / lrl:.1f} s, keeping the heart at {lrl} beats a minute."
+
+
+def font(px, family=UI_FONT, weight=QtGui.QFont.Normal):
+    f = QtGui.QFont(family); f.setPixelSize(px); f.setWeight(weight)
+    return f
+
+
+def fmt_us(v):
+    """Board times in µs -> one readable format: '10 µs', '67 ms', '1.2 s'."""
+    try:
+        v = int(v)
+    except (TypeError, ValueError):
+        return "-"
+    if v < 1000:
+        return f"{v} µs"
+    if v < 10_000:
+        return f"{v / 1000:.1f} ms"
+    if v < 1_000_000:
+        return f"{v / 1000:.0f} ms"
+    return f"{v / 1e6:.1f} s"
+
+
+def qc(hex_, alpha=1.0):
+    c = QtGui.QColor(hex_); c.setAlphaF(alpha)
+    return c
+
+
+def row_color(row):
+    return PACE if row == "Pacing" else IDLE_C if row == "Waiting" else TASK
+
+
+def label(text, px=13, color=TXT2, weight=QtGui.QFont.Normal, wrap=False):
+    w = QtWidgets.QLabel(text); w.setFont(font(px, weight=weight)); w.setStyleSheet(f"color: {color}")
+    w.setWordWrap(wrap)
+    return w
+
+
+def card(title=None):
+    f = QtWidgets.QFrame(); f.setObjectName("card")
+    lay = QtWidgets.QVBoxLayout(f); lay.setContentsMargins(16, 12, 16, 16); lay.setSpacing(8)
+    if title:
+        lay.addWidget(label(title, 15, TXT, QtGui.QFont.Medium))
+    return f, lay
+
+
+def trace_segments(snap, loop):
+    """Board trace -> [(t1_us, t2_us, row)] and the time it is known up to.
+
+    FreeRTOS: the trace is sent by the telemetry task, so its own switch-in is always the
+    last entry and what ran after it is unknown: the data ends there. Super-loop: the loop
+    marks a step and stays in it, so the last step really runs until 'now'."""
+    tr, names = snap["trace"], snap["task_names"]
+    if not tr or snap["board_now"] is None:
+        return None, []
+    ref = max(snap["board_now"], tr[-1][0]) if loop else tr[-1][0]
+    segs = []
+    for (t1, a), (t2, _) in zip(tr, tr[1:] + ([(ref, -1)] if loop else [])):
+        r = STEP_ROW.get(a) or TASK_ROW.get(names.get(a))
+        if r:
+            segs.append((t1, t2, r))
+    return ref, segs
+
+
+def shares(segs, ref, window_us=1_000_000):
+    out = {r: 0.0 for r in ROWS}
+    for t1, t2, r in segs:
+        a, b = max(t1, ref - window_us), min(t2, ref)
+        if b > a:
+            out[r] += b - a
+    return {r: 100 * v / window_us for r, v in out.items()}
+
+
+# --------------------------------------------------------------------- diagram
+
+class BoardDiagram(QtWidgets.QWidget):
+    """How a heartbeat travels through the board. Drawn on a 600x440 canvas, scaled to fit."""
+    VW, VH = 600, 440
+    ANIM_S = 0.8                         # dots are slowed down so the eye can follow them
+
+    HEART = (16, 24, 120, 64)
+    INT = (196, 24, 150, 64)
+    RIGHT = (406, 24, 178, 64)           # pacing task (RTOS) or inbox (super-loop)
+    TIMER_R = (406, 128, 178, 56)
+    TIMER_L = (196, 108, 150, 52)
+    PATHS = {
+        "rtos_beat": [(136, 56), (406, 56)],
+        "rtos_pulse": [(495, 128), (495, 72), (430, 72), (430, 108), (76, 108), (76, 88)],
+        "loop_beat": [(136, 56), (406, 56)],
+        "loop_take": [(495, 88), (495, 200), (375, 200)],
+        "loop_pulse": [(225, 200), (76, 200), (76, 88)],
+    }
+    LOOP_STEPS = ["Pacing", "Telemetry", "Analysis", "ECG download", "Commands"]
+    LOOP_TITLES = ["1  Check inbox, pulse", "2  Telemetry", "3  Analysis", "4  ECG download", "5  Commands"]
+
+    def __init__(self):
+        super().__init__()
+        self.st = {}
+        self.tokens = []                 # (t0, path, colour)
+        self.flash = None                # (t0, text)
+        self.setMinimumSize(520, 380)
+
+    def set_state(self, **st):
+        self.st = st
+        self.tokens = [t for t in self.tokens if st["now"] - t[0] < self.ANIM_S]
+        self.update()
+
+    def add_token(self, now, path, colour, flash_text=None, flash_delay=0.0):
+        self.tokens.append((now, path, colour))
+        if flash_text:
+            self.flash = (now + flash_delay, flash_text)
+
+    # drawing helpers
+    def box(self, p, r, title, sub=None, hl=None, sub_color=None, hl_alpha=0.2):
+        rect = QtCore.QRectF(*r)
+        p.setPen(QtGui.QPen(qc(TXT, 0.12), 1)); p.setBrush(qc(RAISED)); p.drawRoundedRect(rect, 8, 8)
+        if hl:
+            p.setPen(QtGui.QPen(qc(hl), 1.5)); p.setBrush(qc(hl, hl_alpha)); p.drawRoundedRect(rect, 8, 8)
+        p.setPen(qc(TXT)); p.setFont(font(14, weight=QtGui.QFont.Medium))
+        p.drawText(rect.adjusted(10, 7, -8, 0), QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop, title)
+        if sub:
+            p.setPen(qc(sub_color or TXT2)); p.setFont(font(12))
+            p.drawText(rect.adjusted(10, 27, -8, -4), QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop | QtCore.Qt.TextWordWrap, sub)
+
+    def arrow(self, p, pts, colour=MUTED, text=None, at=None, width=1.5):
+        pts = [QtCore.QPointF(*q) for q in pts]
+        p.setPen(QtGui.QPen(qc(colour), width)); p.setBrush(QtCore.Qt.NoBrush)
+        for a, b in zip(pts, pts[1:]):
+            p.drawLine(a, b)
+        a, b = pts[-2], pts[-1]
+        ang = math.atan2(b.y() - a.y(), b.x() - a.x())
+        head = [b, b - QtCore.QPointF(math.cos(ang - 0.45) * 9, math.sin(ang - 0.45) * 9),
+                b - QtCore.QPointF(math.cos(ang + 0.45) * 9, math.sin(ang + 0.45) * 9)]
+        p.setBrush(qc(colour)); p.setPen(QtCore.Qt.NoPen); p.drawPolygon(QtGui.QPolygonF(head))
+        if text:
+            p.setPen(qc(MUTED)); p.setFont(font(12))
+            p.drawText(QtCore.QPointF(*at), text)
+
+    def point_on(self, path, f):
+        pts = self.PATHS[path]
+        segs = [math.dist(a, b) for a, b in zip(pts, pts[1:])]
+        d = f * sum(segs)
+        for (a, b), L in zip(zip(pts, pts[1:]), segs):
+            if d <= L:
+                k = d / L if L else 0
+                return QtCore.QPointF(a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k)
+            d -= L
+        return QtCore.QPointF(*pts[-1])
+
+    def draw_tokens(self, p):
+        now = self.st["now"]
+        for t0, path, colour in self.tokens:
+            pt = self.point_on(path, min(1.0, max(0.0, (now - t0) / self.ANIM_S)))
+            p.setPen(QtCore.Qt.NoPen); p.setBrush(qc(colour, 0.25)); p.drawEllipse(pt, 11, 11)
+            p.setBrush(qc(colour)); p.drawEllipse(pt, 6, 6)
+
+    def flash_level(self):
+        if not self.flash:
+            return 0.0, ""
+        dt = self.st["now"] - self.flash[0]
+        return (max(0.0, 1 - dt / 1.2) if dt >= 0 else 0.0), self.flash[1]
+
+    def paintEvent(self, _):
+        if not self.st:
+            return
+        p = QtGui.QPainter(self); p.setRenderHint(QtGui.QPainter.Antialiasing)
+        sc = min(self.width() / self.VW, self.height() / self.VH)
+        p.translate((self.width() - self.VW * sc) / 2, (self.height() - self.VH * sc) / 2); p.scale(sc, sc)
+        self.box(p, self.HEART, "Heart", "simulated on the laptop")
+        self.box(p, self.INT, "Interrupt", "notes the exact time of each beat")
+        (self.paint_loop if self.st["sched"] == "loop" else self.paint_rtos)(p)
+        self.draw_tokens(p)
+        p.end()
+
+    def timer_text(self):
+        due = self.st.get("due_in")
+        if due is None:
+            return ("times pulses from the top chambers" if self.st.get("mode") == "ddd" else "not counting"), None
+        if due >= -0.005:
+            return f"pulse in {max(due, 0):.2f} s if no beat", None
+        return f"pulse overdue by {-due:.2f} s", ALARM
+
+    def paint_rtos(self, p):
+        lvl, text = self.flash_level()
+        self.box(p, self.RIGHT, "Pacing task", text if lvl > 0 else "highest priority: runs the moment it's needed",
+                 hl=PACE if lvl > 0 else None, hl_alpha=0.25 * lvl)
+        sub, col = self.timer_text()
+        self.box(p, self.TIMER_R, "Timer", sub, sub_color=col)
+        self.arrow(p, [(136, 56), (196, 56)], text="beat", at=(150, 46))
+        self.arrow(p, [(346, 56), (406, 56)], text="wake up", at=(352, 46))
+        self.arrow(p, [(495, 128), (495, 88)], text="time's up", at=(500, 114))
+        self.arrow(p, [(430, 88), (430, 108), (76, 108), (76, 88)], colour=PACE, text="pulse to the heart", at=(196, 124))
+
+        frame = QtCore.QRectF(16, 196, 568, 206)
+        p.setPen(QtGui.QPen(qc(TXT, 0.10), 1, QtCore.Qt.DashLine)); p.setBrush(QtCore.Qt.NoBrush)
+        p.drawRoundedRect(frame, 10, 10)
+        p.setPen(qc(TXT2)); p.setFont(font(13))
+        p.drawText(QtCore.QPointF(28, 218), "Other jobs, lower priority. They run only while the pacing task waits,")
+        p.drawText(QtCore.QPointF(28, 234), "and are paused the instant it needs the CPU.")
+        share, current = self.st["shares"], self.st["current"]
+        for i, r in enumerate(["Analysis", "ECG download", "Telemetry", "Commands", "Watchdog check", "Waiting"]):
+            x, y = 28 + (i % 3) * 186, 248 + (i // 3) * 76
+            on = r == current
+            self.box(p, (x, y, 172, 66), r, f"{share.get(r, 0):.0f} % of CPU" + ("  ·  busy now" if on else ""),
+                     hl=TXT2 if on else None, hl_alpha=0.10)
+            p.setPen(QtCore.Qt.NoPen); p.setBrush(qc(TXT, 0.08)); p.drawRect(QtCore.QRectF(x + 10, y + 54, 152, 3))
+            p.setBrush(qc(TXT2)); p.drawRect(QtCore.QRectF(x + 10, y + 54, 152 * min(share.get(r, 0), 100) / 100, 3))
+        p.setPen(qc(MUTED)); p.setFont(font(12))
+        p.drawText(QtCore.QPointF(16, 428), "Dots are slowed down: on the board a beat reaches the pacing task in about 0.01 ms.")
+
+    def paint_loop(self, p):
+        inbox_n, inbox_age = self.st["inbox"]
+        late = inbox_n and inbox_age > 0.1
+        self.box(p, self.RIGHT, "Inbox", "empty" if not inbox_n else
+                 f"{inbox_n} beat{'s' if inbox_n > 1 else ''} waiting, {inbox_age:.1f} s",
+                 hl=WARN if late else None, sub_color=WARN if late else None)
+        sub, col = self.timer_text()
+        self.box(p, self.TIMER_L, "Timer", sub, sub_color=col, hl=ALARM if col else None, hl_alpha=0.12)
+        self.arrow(p, [(136, 56), (196, 56)], text="beat", at=(150, 46))
+        self.arrow(p, [(346, 56), (406, 56)], text="store", at=(356, 46))
+        self.arrow(p, [(495, 88), (495, 200), (375, 200)], text="picked up at step 1", at=(386, 150))
+        self.arrow(p, [(271, 160), (271, 176)])
+        self.arrow(p, [(225, 200), (76, 200), (76, 88)], colour=PACE, text="pulse", at=(90, 192))
+
+        cx, cy, rx, ry = 300, 300, 215, 100
+        centres = [(cx + rx * math.cos(math.radians(a)), cy + ry * math.sin(math.radians(a)))
+                   for a in (-90, -18, 54, 126, 198)]
+        for i in range(5):
+            a, b = centres[i], centres[(i + 1) % 5]
+            d = math.dist(a, b); ux, uy = (b[0] - a[0]) / d, (b[1] - a[1]) / d
+            self.arrow(p, [(a[0] + ux * 62, a[1] + uy * 30), (b[0] - ux * 62, b[1] - uy * 30)], colour=LINE)
+        current, run_s, share = self.st["current"], self.st["current_s"], self.st["shares"]
+        for i, (row, title) in enumerate(zip(self.LOOP_STEPS, self.LOOP_TITLES)):
+            x, y = centres[i]
+            on = row == current
+            stuck = on and run_s > 0.2
+            self.box(p, (x - 75, y - 24, 150, 48), title,
+                     (f"running {run_s:.1f} s" if stuck else "running") if on else f"{share.get(row, 0):.0f} % of CPU",
+                     hl=(WARN if stuck else PACE if row == "Pacing" else TXT2) if on else None,
+                     sub_color=WARN if stuck else None, hl_alpha=0.18)
+        p.setFont(font(13))
+        r = QtCore.QRectF(cx - 120, cy - 34, 240, 80)
+        if current in self.LOOP_STEPS and run_s > 0.2:
+            p.setPen(qc(WARN))
+            msg = f"Stuck in {current} for {run_s:.1f} s.\nNothing else can run, not even pacing."
+        else:
+            p.setPen(qc(TXT2))
+            msg = "One step at a time, in order.\nA slow step makes all the others wait."
+        p.drawText(r, QtCore.Qt.AlignCenter | QtCore.Qt.TextWordWrap, msg)
+        p.setPen(qc(MUTED)); p.setFont(font(12))
+        p.drawText(QtCore.QPointF(16, 428), "The loop picks up beats and sends pulses only when it reaches step 1.")
+
+
+# ----------------------------------------------------------------- checklist
+
+class Check(QtWidgets.QWidget):
+    def __init__(self, title, why):
+        super().__init__()
+        lay = QtWidgets.QGridLayout(self); lay.setContentsMargins(0, 4, 0, 4)
+        lay.setHorizontalSpacing(12); lay.setVerticalSpacing(2)
+        self.icon = QtWidgets.QLabel(); self.icon.setFixedSize(22, 22); self.icon.setAlignment(QtCore.Qt.AlignCenter)
+        self.icon.setFont(font(13, weight=QtGui.QFont.DemiBold))
+        self.title = label(title, 14, TXT); self.detail = label("", 12, TXT2, wrap=True)
+        lay.addWidget(self.icon, 0, 0, 2, 1, QtCore.Qt.AlignTop); lay.addWidget(self.title, 0, 1); lay.addWidget(self.detail, 1, 1)
+        lay.setColumnStretch(1, 1)
+        self.setToolTip(why)
+        self.set("na", "")
+
+    def set(self, state, detail):
+        """state: ok | bad | warn | na"""
+        sym, col = {"ok": ("✓", ECG), "bad": ("✕", ALARM), "warn": ("!", WARN), "na": ("–", MUTED)}[state]
+        self.icon.setText(sym)
+        self.icon.setStyleSheet(f"color: {col}; border: 1px solid {col}; border-radius: 11px")
+        self.detail.setText(detail)
+
+
+# -------------------------------------------------------------------- window
 
 class Monitor(QtWidgets.QMainWindow):
     def __init__(self, sess: Session, scenario: str):
         super().__init__()
         self.s = sess
-        self.setWindowTitle("g474-pacemaker-rtos - live monitor")
-        self.resize(1360, 1080)
-        pg.setConfigOptions(antialias=True, background="#0b0f14", foreground="#c8d0d8")
+        self.setWindowTitle("Pacemaker on an STM32: live monitor")
+        pg.setConfigOptions(antialias=True, background=CARD, foreground=MUTED)
+        self.scn = scenario
+        self.seen_info = 0.0; self.seen_events = 0
+        self.last_marker_t = 0.0; self.last_sent_t = 0.0
+        self.magnet_on = False
 
         central = QtWidgets.QWidget(); self.setCentralWidget(central)
-        root = QtWidgets.QHBoxLayout(central)
+        outer = QtWidgets.QVBoxLayout(central); outer.setContentsMargins(16, 16, 16, 16); outer.setSpacing(12)
 
-        # --- plots ---------------------------------------------------------
-        left = QtWidgets.QVBoxLayout(); root.addLayout(left, 3)
-        self.caption = QtWidgets.QLabel("")
-        fc = self.caption.font(); fc.setPointSize(15); fc.setBold(True); self.caption.setFont(fc)
-        self.caption.setStyleSheet("color: #ffffff; background: #1c242e; padding: 8px; border-radius: 6px")
-        self.caption.setWordWrap(True); self.caption.hide()
-        left.addWidget(self.caption)
-        plots = pg.GraphicsLayoutWidget()
-        left.addWidget(plots)
-        self.p_ecg = plots.addPlot(row=0, col=0, colspan=2)
-        self.p_ecg.setYRange(-1.3, 2.3); self.p_ecg.setXRange(-WINDOW_S, 0)
-        self.p_ecg.hideAxis("left"); self.p_ecg.showGrid(x=True, y=False, alpha=0.15)
-        self.p_ecg.setLabel("bottom", "seconds")
-        self.p_ecg.setMouseEnabled(False, False)
-        self.ecg_curve = self.p_ecg.plot(pen=pg.mkPen(GREEN, width=2))
-        self.spikes = self.p_ecg.plot(pen=pg.mkPen(RED, width=2), connect="pairs")
-        self.aspikes = self.p_ecg.plot(pen=pg.mkPen(ORANGE, width=2), connect="pairs")
-        self.danger = pg.ScatterPlotItem(size=16, symbol="x", pen=pg.mkPen(RED, width=3))
-        self.pause_pts = pg.ScatterPlotItem(size=14, symbol="s", brush=YELLOW, pen=None)
-        self.p_ecg.addItem(self.danger); self.p_ecg.addItem(self.pause_pts)
+        # verdict banner
+        self.banner = QtWidgets.QFrame(); self.banner.setObjectName("banner")
+        bl = QtWidgets.QHBoxLayout(self.banner); bl.setContentsMargins(20, 12, 16, 12); bl.setSpacing(16)
+        txt = QtWidgets.QVBoxLayout(); txt.setSpacing(2)
+        self.v_title = label("Connecting to the board", 20, TXT, QtGui.QFont.Medium)
+        self.v_title.setTextFormat(QtCore.Qt.RichText)
+        self.v_detail = label("", 14, TXT2, wrap=True)
+        txt.addWidget(self.v_title); txt.addWidget(self.v_detail)
+        bl.addLayout(txt, 1)
+        self.since = label("", 12, MUTED)
+        bl.addWidget(self.since, 0, QtCore.Qt.AlignVCenter)
+        again = QtWidgets.QPushButton("Start over"); again.setToolTip("Clear all counters and judge from now on")
+        again.clicked.connect(lambda: self.restart("Counters cleared"))
+        helpb = QtWidgets.QPushButton("How to read this"); helpb.clicked.connect(self.show_help)
+        for b in (again, helpb):
+            b.setFocusPolicy(QtCore.Qt.NoFocus); bl.addWidget(b)
+        outer.addWidget(self.banner)
 
-        plots.nextRow()
-        self.p_mark = plots.addPlot(row=1, col=0, colspan=2)
-        self.p_mark.setMaximumHeight(110); self.p_mark.setXLink(self.p_ecg)
-        self.p_mark.setYRange(-0.5, 2.5); self.p_mark.hideAxis("bottom")
-        self.p_mark.getAxis("left").setTicks([[(2, "heart"), (1, "sensed"), (0, "paced")]])
-        # legend: purple/orange = atrium, blue/red = ventricle
-        self.p_mark.setMouseEnabled(False, False)
-        self.m_heart = pg.ScatterPlotItem(size=9, symbol="o", brush=GREEN, pen=None)
-        self.m_vs = pg.ScatterPlotItem(size=11, symbol="t1", brush=BLUE, pen=None)
-        self.m_vr = pg.ScatterPlotItem(size=11, symbol="t1", brush=GREY, pen=None)
-        self.m_vp = pg.ScatterPlotItem(size=12, symbol="t", brush=RED, pen=None)
-        self.m_as = pg.ScatterPlotItem(size=10, symbol="t1", brush=PURPLE, pen=None)
-        self.m_ap = pg.ScatterPlotItem(size=10, symbol="t", brush=ORANGE, pen=None)
-        self.m_atr = pg.ScatterPlotItem(size=7, symbol="o", brush=PURPLE, pen=None)
-        for it in (self.m_heart, self.m_vs, self.m_vr, self.m_vp, self.m_as, self.m_ap, self.m_atr):
-            self.p_mark.addItem(it)
+        self.caption = label("", 16, TXT, QtGui.QFont.Medium, wrap=True)
+        self.caption.setStyleSheet(f"color: {TXT}; background: {RAISED}; padding: 10px 16px; border-radius: 10px")
+        self.caption.hide(); outer.addWidget(self.caption)
 
-        self.cpu_tasks = ["pace", "monitor", "telem", "prog", "diag", "upload", "loop", "IDLE"]
-        ticks = [[(i, n) for i, n in enumerate(self.cpu_tasks)]]
+        body = QtWidgets.QHBoxLayout(); body.setSpacing(12); outer.addLayout(body, 1)
+        left = QtWidgets.QVBoxLayout(); left.setSpacing(12); body.addLayout(left, 1)
 
-        # Task timeline: which task the CPU runs, from the board's context-switch trace.
-        self.p_tl = plots.addPlot(row=2, col=0, colspan=2, title="Which task is running (board context-switch trace, last 8 s)")
-        self.p_tl.setMinimumHeight(190); self.p_tl.setMaximumHeight(190)
+        # ---- patient card ---------------------------------------------
+        pc, pl = card()
+        head = QtWidgets.QHBoxLayout(); head.setSpacing(16)
+        ht = QtWidgets.QVBoxLayout(); ht.setSpacing(4)
+        ht.addWidget(label("The patient's heart (simulated on the laptop)", 15, TXT, QtGui.QFont.Medium))
+        self.need = label("", 13, TXT2, wrap=True); ht.addWidget(self.need)
+        self.expect = label("", 13, TXT, wrap=True); ht.addWidget(self.expect)
+        head.addLayout(ht, 1)
+        hr = QtWidgets.QVBoxLayout(); hr.setSpacing(0)
+        hrrow = QtWidgets.QHBoxLayout(); hrrow.setSpacing(6)
+        self.hr = QtWidgets.QLabel("--"); self.hr.setFont(font(44, MONO, QtGui.QFont.Medium))
+        self.hr.setStyleSheet(f"color: {ECG}")
+        hrrow.addStretch(1); hrrow.addWidget(self.hr); hrrow.addWidget(label("beats/min", 13), 0, QtCore.Qt.AlignBottom)
+        hr.addLayout(hrrow); self.hr_note = label("", 12, MUTED); hr.addWidget(self.hr_note, 0, QtCore.Qt.AlignRight)
+        head.addLayout(hr)
+        pl.addLayout(head)
+        self.p_ecg = pg.PlotWidget(); self.p_ecg.setMinimumHeight(150); self.p_ecg.setMaximumHeight(250)
+        self.p_ecg.setYRange(-1.5, 2.3); self.p_ecg.setXRange(-WINDOW_S, 0)
+        self.p_ecg.hideAxis("left"); self.p_ecg.showGrid(x=True, y=False, alpha=0.08)
+        self.p_ecg.setLabel("bottom", "seconds ago", color=MUTED); self.p_ecg.setMouseEnabled(False, False)
+        self.p_ecg.hideButtons(); self.style_axes(self.p_ecg)
+        self.ecg_curve = self.p_ecg.plot(pen=pg.mkPen(ECG, width=2))
+        self.spikes = self.p_ecg.plot(pen=pg.mkPen(PACE, width=2), connect="pairs")
+        self.aspikes = self.p_ecg.plot(pen=pg.mkPen(APACE, width=2), connect="pairs")
+        self.noticed = pg.ScatterPlotItem(size=9, symbol="t1", brush=TXT, pen=None)
+        self.danger = pg.ScatterPlotItem(size=16, symbol="x", pen=pg.mkPen(ALARM, width=3))
+        self.pause_pts = pg.ScatterPlotItem(size=12, symbol="s", brush=WARN, pen=None)
+        for it in (self.noticed, self.danger, self.pause_pts):
+            self.p_ecg.addItem(it)
+        pl.addWidget(self.p_ecg, 1)
+        legend = QtWidgets.QHBoxLayout(); legend.setSpacing(20)
+        for sym, col, text in [("━", ECG, "heartbeat"), ("┃", PACE, "pacemaker pulse"),
+                               ("▼", TXT, "board noticed a natural beat"), ("■", WARN, "no beat for over 2 s"),
+                               ("✕", ALARM, "pulse at a dangerous moment")]:
+            legend.addWidget(QtWidgets.QLabel(f'<span style="color:{col}">{sym}</span>&nbsp; '
+                                              f'<span style="color:{TXT2}">{text}</span>'))
+        legend.addStretch(1); pl.addLayout(legend)
+        left.addWidget(pc, 4)
+
+        # ---- board card ------------------------------------------------
+        bc, blay = card()
+        self.board_title = label("", 15, TXT, QtGui.QFont.Medium); blay.addWidget(self.board_title)
+        self.board_sub = label("", 13, TXT2, wrap=True); blay.addWidget(self.board_sub)
+        brow = QtWidgets.QHBoxLayout(); brow.setSpacing(16); blay.addLayout(brow, 1)
+        self.diagram = BoardDiagram(); brow.addWidget(self.diagram, 5)
+        charts = QtWidgets.QVBoxLayout(); charts.setSpacing(6); brow.addLayout(charts, 6)
+        ticks = [[(len(ROWS) - 1 - i, r) for i, r in enumerate(ROWS)]]
+        self.tl_title = label("What the CPU did, second by second", 13, TXT2)
+        self.p_tl = pg.PlotWidget(); self.p_tl.hideButtons()
         self.p_tl.setXRange(-WINDOW_S, 0); self.p_tl.setMouseEnabled(False, False)
-        self.p_tl.getAxis("left").setTicks(ticks); self.p_tl.setYRange(-0.6, len(self.cpu_tasks) - 0.4)
-        self.tl_rows = [self.p_tl.plot(pen=pg.mkPen(self.task_color(n), width=9), connect="pairs") for n in self.cpu_tasks]
-
-        # Zoom: a few milliseconds around the latest pace.
-        self.p_zoom = plots.addPlot(row=3, col=0, title="Zoom: 3 ms around the latest pace")
-        self.p_zoom.setMinimumHeight(230); self.p_zoom.setMaximumHeight(230)
+        self.p_tl.getAxis("left").setTicks(ticks); self.p_tl.setYRange(-0.6, len(ROWS) - 0.4)
+        self.p_tl.setLabel("bottom", "seconds ago", color=MUTED); self.style_axes(self.p_tl)
+        self.tl_rows = [self.p_tl.plot(pen=pg.mkPen(row_color(r), width=8), connect="pairs") for r in ROWS]
+        charts.addWidget(self.tl_title); charts.addWidget(self.p_tl, 1)
+        self.zoom_title = label("Close-up of the last pulse", 13, TXT2, wrap=True)
+        self.p_zoom = pg.PlotWidget(); self.p_zoom.hideButtons()
         self.p_zoom.setXRange(-1.5, 1.5); self.p_zoom.setMouseEnabled(False, False)
-        self.p_zoom.setLabel("bottom", "ms from the pace")
-        self.p_zoom.getAxis("left").setTicks(ticks); self.p_zoom.setYRange(-0.6, len(self.cpu_tasks) - 0.4)
-        self.zoom_rows = [self.p_zoom.plot(pen=pg.mkPen(self.task_color(n), width=9), connect="pairs") for n in self.cpu_tasks]
-        self.zoom_line = pg.InfiniteLine(0, angle=90, pen=pg.mkPen(RED, width=1, style=QtCore.Qt.DashLine))
-        self.p_zoom.addItem(self.zoom_line)
+        self.p_zoom.getAxis("left").setTicks(ticks); self.p_zoom.setYRange(-0.6, len(ROWS) - 0.4)
+        self.p_zoom.setLabel("bottom", "milliseconds around the last pulse", color=MUTED); self.style_axes(self.p_zoom)
+        self.zoom_rows = [self.p_zoom.plot(pen=pg.mkPen(row_color(r), width=8), connect="pairs") for r in ROWS]
+        self.p_zoom.addItem(pg.InfiniteLine(0, angle=90, pen=pg.mkPen(PACE, width=1, style=QtCore.Qt.DashLine)))
+        charts.addWidget(self.zoom_title); charts.addWidget(self.p_zoom, 1)
+        left.addWidget(bc, 7)
 
-        self.p_cpu = plots.addPlot(row=3, col=1, title="CPU per task (last second)")
-        plots.ci.layout.setColumnStretchFactor(0, 3)
-        plots.ci.layout.setColumnStretchFactor(1, 2)
-        self.p_zoom.setMaximumWidth(520); self.p_cpu.setMaximumWidth(340)
-        self.p_cpu.setMinimumHeight(230); self.p_cpu.setMaximumHeight(230); self.p_cpu.setXRange(0, 100); self.p_cpu.setMouseEnabled(False, False)
-        self.p_cpu.setLabel("bottom", "% of CPU")
-        self.p_cpu.getAxis("left").setTicks(ticks)
-        self.p_cpu.setYRange(-0.6, len(self.cpu_tasks) - 0.4)
-        self.cpu_bars = pg.BarGraphItem(x0=0, y=list(range(len(self.cpu_tasks))), height=0.6,
-                                        width=[0] * len(self.cpu_tasks), brush=BLUE)
-        self.p_cpu.addItem(self.cpu_bars)
+        # ---- right column ---------------------------------------------
+        right = QtWidgets.QVBoxLayout(); right.setSpacing(12); right.setContentsMargins(0, 0, 0, 0)
+        rw = QtWidgets.QWidget(); rw.setLayout(right); rw.setFixedWidth(400)
+        body.addWidget(rw)
+        cc, cl = card("Is it working?")
+        cl.setSpacing(2)
+        self.checks = {
+            "pause": Check("The heart never stopped", "Over 2 s without a beat makes a real patient dizzy or faint."),
+            "late": Check("Pulses were on time", f"A pulse more than {LATE_LIMIT_US // 1000} ms late counts as late. "
+                                                 "Late pulses mean slow or missing beats."),
+            "notice": Check("Natural beats were noticed quickly", "If the board notices a natural beat late, it may "
+                                                                    "pulse on top of it."),
+            "danger": Check("No pulse at a dangerous moment", "A pulse in the heart's recovery phase (T-wave) can "
+                                                               "start a deadly rhythm."),
+            "wasted": Check("No wasted pulses", "A pulse right after a natural beat does nothing and wastes battery."),
+            "alive": Check("Pacemaker software kept running", "A frozen pacemaker gets rebooted by its watchdog, "
+                                                               "with no pulses meanwhile."),
+        }
+        for c in self.checks.values():
+            cl.addWidget(c)
+        right.addWidget(cc)
 
-        # --- side panel ----------------------------------------------------
-        side = QtWidgets.QVBoxLayout(); root.addLayout(side, 1)
-        self.status = QtWidgets.QLabel("STARTING")
-        self.status.setAlignment(QtCore.Qt.AlignCenter)
-        self.status.setMinimumHeight(70)
-        f = self.status.font(); f.setPointSize(22); f.setBold(True); self.status.setFont(f)
-        side.addWidget(self.status)
-
-        self.hr = QtWidgets.QLabel("-- bpm"); fh = self.hr.font(); fh.setPointSize(30); self.hr.setFont(fh)
-        self.hr.setAlignment(QtCore.Qt.AlignCenter); side.addWidget(self.hr)
-
-        grid = QtWidgets.QFormLayout(); side.addLayout(grid)
-        self.vals = {}
-        for key, label in [("paced", "Paced beats"), ("r_on_t", "Paced in T-wave (R-on-T)"),
-                           ("pauses", "Pauses > 2 s"), ("no_capture", "Wasted paces"),
-                           ("avsync", "Beats in step with the atrium"),
-                           ("perr", "Pace timing error (µs, last/max)"),
-                           ("slat", "Sense latency (µs, last/max)")]:
-            w = QtWidgets.QLabel("-"); grid.addRow(label, w); self.vals[key] = w
-
-        box = QtWidgets.QGroupBox("Patient (simulated heart)"); side.addWidget(box)
-        bl = QtWidgets.QFormLayout(box)
+        ctl, form_l = card("Try it")
+        form = QtWidgets.QFormLayout(); form.setHorizontalSpacing(12); form.setVerticalSpacing(8)
+        form.setFieldGrowthPolicy(QtWidgets.QFormLayout.AllNonFixedFieldsGrow)
+        form_l.addLayout(form)
         self.sc = QtWidgets.QComboBox()
         for k, v in SCENARIOS.items():
             self.sc.addItem(v.name, k)
         self.sc.setCurrentIndex(list(SCENARIOS).index(scenario))
-        self.sc.currentIndexChanged.connect(lambda _: self.s.set_scenario(self.sc.currentData()))
-        bl.addRow("Rhythm", self.sc)
+        self.sc.currentIndexChanged.connect(self.on_scenario)
+        form.addRow(self.flabel("Patient"), self.sc)
+        self.mode = QtWidgets.QComboBox()
+        for code, name, tip in MODES:
+            self.mode.addItem(name, code); self.mode.setItemData(self.mode.count() - 1, tip, QtCore.Qt.ToolTipRole)
+        self.mode.currentIndexChanged.connect(self.on_mode)
+        form.addRow(self.flabel("Pacemaker"), self.mode)
+        for c in (self.sc, self.mode):
+            c.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            c.setMinimumContentsLength(10)
+        self.lrl = QtWidgets.QSpinBox(); self.lrl.setRange(30, 120); self.lrl.setValue(60); self.lrl.setSuffix(" beats/min")
+        self.lrl.setToolTip("The pacemaker never lets the heart go slower than this")
+        self.lrl.valueChanged.connect(lambda v: (self.s.cmd(f"lrl {v}", wait=0), self.restart(f"Minimum rate set to {v}")))
+        form.addRow(self.flabel("Minimum rate"), self.lrl)
+        seg = QtWidgets.QHBoxLayout(); seg.setSpacing(0)
+        self.sched_btns = []
+        for i, (text, tip) in enumerate([("FreeRTOS", "Tasks with priorities: urgent work interrupts slow work"),
+                                         ("Super-loop", "No RTOS: one job at a time, in a fixed order")]):
+            b = QtWidgets.QPushButton(text); b.setCheckable(True); b.setToolTip(tip)
+            b.setObjectName("segL" if i == 0 else "segR")
+            b.clicked.connect(lambda _, i=i: self.set_sched(i))
+            seg.addWidget(b); self.sched_btns.append(b)
+        self.sched_btns[0].setChecked(True); self.sched_code = "rtos"
+        form.addRow(self.flabel("Software"), seg)
+        lrow = QtWidgets.QHBoxLayout()
+        self.load = QtWidgets.QSlider(QtCore.Qt.Horizontal); self.load.setRange(0, 90); self.load.setSingleStep(10)
+        self.load.setToolTip("How busy the board is with rhythm analysis in the background")
+        self.load_lbl = label("0 %", 13, TXT); self.load_lbl.setFixedWidth(40)
+        self.load_lbl.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+        self.load.valueChanged.connect(self.on_load)
+        lrow.addWidget(self.load); lrow.addWidget(self.load_lbl)
+        form.addRow(self.flabel("Busy with work"), lrow)
+        btns = QtWidgets.QHBoxLayout(); btns.setSpacing(8)
+        b1 = QtWidgets.QPushButton("Doctor downloads ECG"); b1.setToolTip("A 3 s job, like a doctor reading the device")
+        b1.clicked.connect(lambda: self.s.cmd("upload", wait=0))
+        b2 = QtWidgets.QPushButton("Freeze the analysis"); b2.setToolTip("Simulates a software bug: the analysis code gets stuck forever")
+        b2.clicked.connect(lambda: self.s.cmd("hang diag", wait=0))
+        btns.addWidget(b1); btns.addWidget(b2); form_l.addLayout(btns)
+        self.magnet = QtWidgets.QCheckBox("Magnet test: fixed 85 beats/min (or blue button)")
+        self.magnet.toggled.connect(lambda on: (self.s.cmd(f"magnet {int(on)}", wait=0),
+                                                self.restart("Magnet test " + ("on" if on else "off"))))
+        form_l.addWidget(self.magnet)
+        right.addWidget(ctl)
 
-        box2 = QtWidgets.QGroupBox("Pacemaker (STM32 board)"); side.addWidget(box2)
-        pl = QtWidgets.QFormLayout(box2)
-        self.mode = QtWidgets.QComboBox(); self.mode.addItems(["vvi", "ddd", "voo", "off"])
-        self.mode.currentTextChanged.connect(lambda m: self.s.cmd(f"mode {m}", wait=0))
-        pl.addRow("Mode", self.mode)
-        self.lrl = QtWidgets.QSpinBox(); self.lrl.setRange(30, 120); self.lrl.setValue(60); self.lrl.setSuffix(" bpm")
-        self.lrl.valueChanged.connect(lambda v: self.s.cmd(f"lrl {v}", wait=0))
-        pl.addRow("Lower rate", self.lrl)
-        self.magnet = QtWidgets.QCheckBox("Magnet (or press B1)")
-        self.magnet.toggled.connect(lambda on: self.s.cmd(f"magnet {int(on)}", wait=0))
-        pl.addRow(self.magnet)
-        self.extra_controls(pl)
-
-        self.log = QtWidgets.QListWidget(); self.log.setWordWrap(True); side.addWidget(self.log, 1)
-        self.seen_events = 0
-        self.last_info = 0.0
-        self.board_reset_at = -99.0
+        ec, el = card("What happened")
+        self.log = QtWidgets.QListWidget(); self.log.setWordWrap(True); self.log.setFont(font(12))
+        el.addWidget(self.log, 1)
+        right.addWidget(ec, 1)
 
         self.timer = QtCore.QTimer(self); self.timer.timeout.connect(self.refresh); self.timer.start(33)
 
+    # ---------------------------------------------------------- helpers
     @staticmethod
-    def task_color(name):
-        return RED if name == "pace" else GREY if name == "IDLE" else YELLOW if name == "loop" else BLUE
+    def flabel(text):
+        w = label(text, 13); w.setFixedWidth(100)
+        return w
 
-    def draw_trace(self, snap):
-        tr, names = snap["trace"], snap["task_names"]
-        if len(tr) < 2 or not names or snap["board_now"] is None:
-            return
-        row_of = {tid: self.cpu_tasks.index(n) for tid, n in names.items() if n in self.cpu_tasks}
-        ref = max(snap["board_now"], tr[-1][0])
-        tr = tr + [(ref, -1)]             # the task running now runs until now
-        rows = [[] for _ in self.cpu_tasks]
-        for (t1, tid), (t2, _) in zip(tr, tr[1:]):
-            if t2 < ref - WINDOW_S * 1e6 or tid not in row_of:
-                continue
-            rows[row_of[tid]] += [(t1 - ref) / 1e6, (t2 - ref) / 1e6]
-        for item, xs in zip(self.tl_rows, rows):
-            item.setData(xs, [self.tl_rows.index(item)] * len(xs))
+    @staticmethod
+    def style_axes(plot):
+        for name in ("left", "bottom"):
+            ax = plot.getAxis(name)
+            ax.setTextPen(MUTED); ax.setPen(pg.mkPen((237, 237, 237, 28)))
+            ax.setStyle(tickFont=font(12), tickTextOffset=8)
 
-        paces = [m[2] for m in snap["markers"] if m[1] in ("VP", "AP") and tr[0][0] < m[2] < ref - 1600]
-        if not paces:
-            return
-        tp = paces[-1]
-        zrows = [[] for _ in self.cpu_tasks]
-        cut_into, pace_us = None, None
-        for (t1, tid), (t2, _) in zip(tr, tr[1:]):
-            if t2 < tp - 1500 or t1 > tp + 1500 or tid not in row_of:
-                continue
-            a, b = max(t1, tp - 1500), min(t2, tp + 1500)
-            zrows[row_of[tid]] += [(a - tp) / 1000, (b - tp) / 1000]
+    def note(self, text, colour=None):
+        item = QtWidgets.QListWidgetItem(f"{self.s.now():6.1f} s   {text}")
+        if colour:
+            item.setForeground(QtGui.QColor(colour))
+        self.log.insertItem(0, item)
+        while self.log.count() > 200:
+            self.log.takeItem(self.log.count() - 1)
 
-        # The pace task's own run that contains the pace, and who ran just before it.
-        for i in range(1, len(tr) - 1):
-            (t1, tid), (t2, _) = tr[i], tr[i + 1]
-            if names.get(tid) == "pace" and t1 <= tp <= t2:
-                pace_us = t2 - t1
-                prev = names.get(tr[i - 1][1])
-                cut_into = prev if prev not in (None, "IDLE") else None
-                break
-            if names.get(tid) == "loop" and t1 <= tp <= t2:
-                pace_us = -1             # paced from inside the super-loop
-                break
-        for i, (item, xs) in enumerate(zip(self.zoom_rows, zrows)):
-            item.setData(xs, [i] * len(xs))
-        if pace_us == -1:
-            self.p_zoom.setTitle("Latest pace: no tasks, the loop paced when it got to it")
-        elif cut_into and pace_us is not None:
-            self.p_zoom.setTitle(f"Latest pace: pace task cut into '{cut_into}' for {pace_us} µs")
-        elif pace_us is not None:
-            self.p_zoom.setTitle(f"Latest pace: pace task ran {pace_us} µs")
+    def restart(self, why):
+        self.s.reset_counts()
+        self.seen_events = 0
+        self.note(why)
 
-    def extra_controls(self, layout):
-        """Scheduler switch, background CPU load and the long 'download' job."""
-        self.sched = QtWidgets.QComboBox()
-        self.sched.addItem("FreeRTOS (preemptive)", "rtos")
-        self.sched.addItem("Super-loop (no RTOS)", "loop")
-        self.sched.currentIndexChanged.connect(
-            lambda _: (self.s.cmd(f"sched {self.sched.currentData()}", wait=0), self.s.cmd("reset", wait=0)))
-        layout.addRow("Scheduler", self.sched)
-        self.load = QtWidgets.QSlider(QtCore.Qt.Horizontal); self.load.setRange(0, 90); self.load.setSingleStep(10)
-        self.load_lbl = QtWidgets.QLabel("0 %")
-        self.load.valueChanged.connect(lambda v: (self.load_lbl.setText(f"{v} %"), self.s.cmd(f"load {v}", wait=0)))
-        row = QtWidgets.QHBoxLayout(); row.addWidget(self.load); row.addWidget(self.load_lbl)
-        layout.addRow("Analysis load", row)
-        btn = QtWidgets.QPushButton("Download ECG episode (3 s job)")
-        btn.clicked.connect(lambda: self.s.cmd("upload", wait=0))
-        layout.addRow(btn)
-        bug = QtWidgets.QPushButton("Inject bug: analysis task hangs")
-        bug.clicked.connect(lambda: self.s.cmd("hang diag", wait=0))
-        layout.addRow(bug)
+    def set_sched(self, i):
+        for j, b in enumerate(self.sched_btns):
+            b.setChecked(j == i)
+        code = ["rtos", "loop"][i]
+        if code != self.sched_code:
+            self.sched_code = code
+            self.s.cmd(f"sched {code}", wait=0)
+            self.restart("Switched to " + ("FreeRTOS" if code == "rtos" else "super-loop (no RTOS)"))
 
+    def on_scenario(self, _):
+        self.scn = self.sc.currentData()
+        self.s.set_scenario(self.scn)
+        self.restart("Patient: " + self.sc.currentText())
+
+    def on_mode(self, _):
+        self.s.cmd(f"mode {self.mode.currentData()}", wait=0)
+        self.restart("Pacemaker mode: " + self.mode.currentText())
+
+    def on_load(self, v):
+        self.load_lbl.setText(f"{v} %")
+        self.s.cmd(f"load {v}", wait=0)
+        self.s.reset_counts(); self.seen_events = 0
+
+    def reapply(self):
+        """After a reboot the board is back in its defaults; send the settings this screen shows."""
+        for c in (f"sched {self.sched_code}", f"load {self.load.value()}", f"mode {self.mode.currentData()}",
+                  f"lrl {self.lrl.value()}", f"magnet {int(self.magnet.isChecked())}"):
+            self.s.cmd(c, wait=0)
+        self.note("Settings sent to the board again after its reboot")
+
+    def show_help(self):
+        QtWidgets.QMessageBox.information(self, "How to read this", HELP_TEXT)
+
+    # ---------------------------------------------------------- refresh
     def refresh(self):
         snap = self.s.snapshot()
-        now = snap["now"]
+        now, o, st = snap["now"], snap["outcomes"], snap["stats"]
+        mode, lrl, magnet = self.mode.currentData(), self.lrl.value(), self.magnet.isChecked()
+        since = snap["counts_since"]
+
+        # ECG
         t = np.linspace(now - WINDOW_S, now, int(WINDOW_S * FS))
         self.ecg_curve.setData(t - now, ecg(t, snap["beats"]))
-
         paces = [b.t - now for b in snap["beats"] if b.kind in ("VP", "X") and b.t > now - WINDOW_S]
-        xs = np.repeat(paces, 2); ys = np.tile([-1.0, 2.1], len(paces))
-        self.spikes.setData(xs, ys)
+        self.spikes.setData(np.repeat(paces, 2), np.tile([-1.0, 2.1], len(paces)))
         ap = [b.t - now for b in snap["beats"] if b.kind == "AP" and b.t > now - WINDOW_S]
         self.aspikes.setData(np.repeat(ap, 2), np.tile([-0.5, 1.2], len(ap)))
-
+        seen = [m[0] - now for m in snap["markers"] if m[1] in ("VS", "AS") and m[0] > now - WINDOW_S]
+        self.noticed.setData(seen, [-1.3] * len(seen))
         ev = [(e[0] - now, e[1]) for e in snap["events"] if e[0] > now - WINDOW_S]
-        self.danger.setData([x for x, k in ev if k in ("RT", "NOCAP")], [2.0] * sum(k in ("RT", "NOCAP") for _, k in ev))
-        self.pause_pts.setData([x for x, k in ev if k == "PAUSE"], [-1.1] * sum(k == "PAUSE" for _, k in ev))
+        bad = [x for x, k in ev if k in ("RT", "NOCAP")]
+        self.danger.setData(bad, [2.0] * len(bad))
+        pz = [x for x, k in ev if k == "PAUSE"]
+        self.pause_pts.setData(pz, [-1.1] * len(pz))
 
-        win = lambda ts: [x - now for x in ts if x > now - WINDOW_S]
-        heart_v = win([b.t for b in snap["beats"] if b.kind in ("N", "E")])
-        self.m_heart.setData(heart_v, [2] * len(heart_v))
-        mk = {k: win([m[0] for m in snap["markers"] if m[1] == k]) for k in ("VS", "VR", "VP", "AS", "AP")}
-        heart_a = win([b.t for b in snap["beats"] if b.kind == "P"])
-        self.m_atr.setData(heart_a, [2.25] * len(heart_a))
-        self.m_as.setData(mk["AS"], [1.25] * len(mk["AS"]))
-        self.m_ap.setData(mk["AP"], [0.25] * len(mk["AP"]))
-        self.m_vs.setData(mk["VS"], [1] * len(mk["VS"]))
-        self.m_vr.setData(mk["VR"], [1] * len(mk["VR"]))
-        self.m_vp.setData(mk["VP"], [0] * len(mk["VP"]))
-
+        # heart rate
         vbeats = [b.t for b in snap["beats"] if b.kind in ("N", "E", "VP")]
-        if len(vbeats) >= 3:
-            rr = np.diff(vbeats[-5:]).mean()
-            self.hr.setText(f"{60 / rr:.0f} bpm")
+        gap = now - vbeats[-1] if vbeats else 0
+        if gap > 1.6:
+            if gap > 2.5:
+                self.hr.setText("0")
+            self.hr.setStyleSheet(f"color: {WARN}")
+            self.hr_note.setText(f"no beat for {gap:.1f} s")
+        elif len(vbeats) >= 3:
+            rate = 60 / float(np.median(np.diff(vbeats[-6:])))
+            self.hr.setText(f"{rate:.0f}")
+            low = mode != "off" and rate < lrl - 5
+            self.hr.setStyleSheet(f"color: {WARN if low else ECG}")
+            self.hr_note.setText(f"pacemaker minimum: {lrl}" if mode != "off" else "pacemaker off")
+        self.need.setText(PATIENT[self.scn])
+        self.expect.setText(expectation(self.scn, mode, lrl, magnet))
 
-        o = snap["outcomes"]
-        total = o["intrinsic"] + o["paced"]
-        self.vals["paced"].setText(f"{o['paced']}  ({100 * o['paced'] / max(total, 1):.0f} %)")
-        for k in ("r_on_t", "pauses", "no_capture"):
-            self.vals[k].setText(str(o[k]))
-            self.vals[k].setStyleSheet(f"color: {RED if o[k] else '#c8d0d8'}; font-weight: bold")
-        self.vals["avsync"].setText(f"{100 * o['av_synced'] / max(total, 1):.0f} %")
-        st = snap["stats"]
-        self.vals["perr"].setText(st.get("perr", "-")); self.vals["slat"].setText(st.get("slat", "-"))
-
-        self.draw_trace(snap)
-        cpu = snap["cpu"]
-        self.cpu_bars.setOpts(width=[cpu.get(n, 0) for n in self.cpu_tasks],
-                              brushes=[self.task_color(n) for n in self.cpu_tasks])
-
-        for t_i, line in snap["info"]:
-            if t_i > self.last_info and line[0] in "WF" or (t_i > self.last_info and line.startswith(("I hello", "I upload", "I diag"))):
-                text = line[2:]
-                if line.startswith("I hello"):
-                    text = "Board started (reset cause: " + line.split("reset=")[-1] + ")"
-                    self.board_reset_at = now
-                item = QtWidgets.QListWidgetItem(f"{t_i:7.1f} s  {text}")
-                if line[0] in "WF" or "watchdog" in text:
-                    item.setForeground(QtGui.QColor(YELLOW if line[0] == "W" else RED))
-                self.log.insertItem(0, item)
-        if snap["info"]:
-            self.last_info = max(self.last_info, snap["info"][-1][0])
-
-        recent = [e for e in snap["events"] if e[0] > now - 3]
-        if now - self.board_reset_at < 3 and self.board_reset_at > 1:
-            self.set_status("PACEMAKER REBOOTED", RED)
-        elif any(e[1] == "RT" for e in recent):
-            self.set_status("R-on-T  DANGER", RED)
-        elif any(e[1] == "PAUSE" for e in recent) or (vbeats and now - vbeats[-1] > 2.0):
-            self.set_status("PAUSE  (dizzy)", YELLOW)
+        # board view
+        loop = self.sched_code == "loop"
+        ref, segs = trace_segments(snap, loop)
+        if loop:
+            self.board_title.setText("Inside the board: super-loop, no RTOS")
+            self.board_sub.setText("One loop does every job in a fixed order. While a long job runs, beats wait in the "
+                                   "inbox and no pulse can go out.")
         else:
-            self.set_status("STABLE", GREEN)
+            self.board_title.setText("Inside the board: FreeRTOS")
+            self.board_sub.setText("Each job is a task with a priority. Pacing has the highest, so it interrupts whatever "
+                                   "is running the moment a beat arrives or a pulse is due.")
+        self.update_board(snap, ref, segs, mode, lrl, magnet, loop)
 
-        for e in snap["events"][self.seen_events:] if len(snap["events"]) > self.seen_events else []:
-            names = {"RT": "R-on-T: paced in the T-wave", "PAUSE": "Pause", "NOCAP": "Wasted pace (refractory)"}
-            self.log.insertItem(0, f"{e[0]:7.1f} s  {names[e[1]]}  ({e[2] * 1000:.0f} ms)")
-        self.seen_events = len(snap["events"])
+        # checks + verdict
+        self.update_checks(snap, o, st, mode, since, loop, segs, ref)
+        self.since.setText(f"judging the last {now - since:.0f} s")
 
-    def set_status(self, text, color):
-        self.status.setText(text)
-        self.status.setStyleSheet(f"background: {color}; color: #0b0f14; border-radius: 8px")
+        # event log
+        for t_i, line in snap["info"]:
+            if t_i <= self.seen_info:
+                continue
+            self.seen_info = t_i
+            if line.startswith("I hello") and t_i > 1.0:
+                QtCore.QTimer.singleShot(300, self.reapply)
+            if line.startswith("I magnet") and line.endswith("0") and not self.magnet_on:
+                continue                   # the boot message, not a change
+            self.magnet_on = line.endswith("1") if line.startswith("I magnet") else self.magnet_on
+            msg, col = self.translate(line)
+            if msg:
+                item = QtWidgets.QListWidgetItem(f"{t_i:6.1f} s   {msg}")
+                if col:
+                    item.setForeground(QtGui.QColor(col))
+                self.log.insertItem(0, item)
+        evs = snap["events"]
+        if len(evs) < self.seen_events:
+            self.seen_events = 0
+        for e in evs[self.seen_events:]:
+            text = {"RT": "Pulse hit the heart's recovery phase (dangerous)",
+                    "PAUSE": f"Heart stopped for {e[2]:.1f} s",
+                    "NOCAP": "Wasted pulse, right after a natural beat"}[e[1]]
+            item = QtWidgets.QListWidgetItem(f"{e[0]:6.1f} s   {text}")
+            item.setForeground(QtGui.QColor(WARN if e[1] == "PAUSE" else ALARM))
+            self.log.insertItem(0, item)
+        self.seen_events = len(evs)
+
+    @staticmethod
+    def translate(line):
+        if line.startswith("I hello"):
+            cause = line.split("reset=")[-1]
+            return (("Board rebooted by its watchdog: the software had frozen", ALARM) if cause == "watchdog" else
+                    (f"Board started ({cause})", None))
+        if line.startswith("I upload start"):
+            return "Doctor started an ECG download (3 s job)", None
+        if line.startswith("I upload done"):
+            parts = line.split()
+            ms = parts[3] if len(parts) > 3 else ""
+            return (f"ECG download finished in {int(ms) / 1000:.1f} s" if ms.isdigit() else "ECG download finished"), None
+        if line.startswith("I diag hung"):
+            return "Software bug injected: the analysis code is stuck", WARN
+        if line.startswith("I magnet"):
+            return ("Magnet test on (blue button)" if line.endswith("1") else "Magnet test off"), None
+        if line.startswith("W restarted"):
+            ms = line.split("after ")[1].split(" ms")[0]
+            return f"Watchdog restarted the stuck analysis after {int(ms) / 1000:.1f} s. Pacing never stopped", ECG
+        if line.startswith("W ") and "stuck" in line:
+            return "Watchdog: a critical job is stuck, the board will reboot", ALARM
+        if line.startswith("F "):
+            return "Board crashed: " + line[2:], ALARM
+        return None, None
+
+    def update_board(self, snap, ref, segs, mode, lrl, magnet, loop):
+        now = snap["now"]
+        share = shares(segs, ref) if segs else {}
+        if loop:
+            current = segs[-1][2] if segs else None
+            current_s = (ref - segs[-1][0]) / 1e6 if segs else 0.0
+        else:   # busiest job over the last 150 ms of trace
+            recent = shares(segs, ref, 150_000) if segs else {}
+            busy = {r: v for r, v in recent.items() if r not in ("Waiting", "Pacing", "Telemetry")}
+            current = max(busy, key=busy.get) if busy and max(busy.values()) > 5 else None
+            current_s = 0.0
+
+        # pulse countdown from the last ventricular event, on the board's clock
+        due_in = None
+        if (mode in ("vvi", "voo") or magnet) and snap["board_now"]:
+            vm = [m for m in snap["markers"] if m[0] > snap["boot_t"] and
+                  (m[1] == "VP" or (m[1] == "VS" and mode == "vvi" and not magnet))]
+            if vm:
+                due_in = vm[-1][2] / 1e6 + 60 / (85 if magnet else lrl) - snap["board_now"] / 1e6
+
+        # inbox: beats sent to the board that it has not acknowledged yet
+        chambers = ("A", "V") if mode == "ddd" else ("V",)
+        acks = [m[0] for m in snap["markers"] if m[1] in ("VS", "VR", "AS", "AR")]
+        last_ack = max(acks[-1] if acks else 0.0, snap["counts_since"])
+        waiting = [t for t, ch in snap["sent"] if ch in chambers and t > last_ack + 0.003]
+        inbox = (len(waiting), now - waiting[0] if waiting else 0.0) if mode in ("vvi", "ddd") else (0, 0.0)
+
+        # animate new heartbeats and pulses
+        for t, ch in snap["sent"]:
+            if t > self.last_sent_t:
+                self.last_sent_t = t
+                if ch in chambers and mode in ("vvi", "ddd"):
+                    if loop:
+                        self.diagram.add_token(now, "loop_beat", ECG)
+                    else:
+                        self.diagram.add_token(now, "rtos_beat", ECG, "Beat noticed: next pulse postponed",
+                                               BoardDiagram.ANIM_S)
+        for m in snap["markers"]:
+            if m[0] > self.last_marker_t:
+                self.last_marker_t = m[0]
+                if m[1] in ("VP", "AP"):
+                    col = PACE if m[1] == "VP" else APACE
+                    if loop:
+                        self.diagram.add_token(now, "loop_pulse", col)
+                    else:
+                        self.diagram.add_token(now, "rtos_pulse", col, "Time's up: pulse sent", BoardDiagram.ANIM_S * 0.2)
+                elif loop and m[1] in ("VS", "AS"):
+                    self.diagram.add_token(now, "loop_take", ECG)
+        self.diagram.set_state(now=now, sched="loop" if loop else "rtos", mode=mode, shares=share,
+                               current=current, current_s=current_s, due_in=due_in, inbox=inbox)
+
+        # timeline
+        if not segs:
+            return
+        rows = {r: [] for r in ROWS}
+        for t1, t2, r in segs:
+            if t2 >= ref - WINDOW_S * 1e6:
+                rows[r] += [(t1 - ref) / 1e6, (t2 - ref) / 1e6]
+        for i, r in enumerate(ROWS):
+            self.tl_rows[i].setData(rows[r], [len(ROWS) - 1 - i] * len(rows[r]))
+        self.tl_title.setText("What the CPU did, second by second (" +
+                              ("each bar is a loop step)" if loop else "each bar is a task)"))
+
+        pulses = [m for m in snap["markers"] if m[0] > snap["boot_t"] and m[1] in ("VP", "AP")
+                  and segs[0][0] < m[2] < ref - 1600]
+        if not pulses:
+            self.zoom_title.setText("Close-up of the last pulse: no pulse yet")
+            return
+        tp, err = pulses[-1][2], pulses[-1][3]
+        z = {r: [] for r in ROWS}
+        for t1, t2, r in segs:
+            if t2 >= tp - 1500 and t1 <= tp + 1500:
+                z[r] += [(max(t1, tp - 1500) - tp) / 1000, (min(t2, tp + 1500) - tp) / 1000]
+        for i, r in enumerate(ROWS):
+            self.zoom_rows[i].setData(z[r], [len(ROWS) - 1 - i] * len(z[r]))
+        if loop:
+            self.zoom_title.setText(f"Close-up of the last pulse: the loop reached the pulse step {fmt_us(err)} late"
+                                    if err > LATE_LIMIT_US else
+                                    "Close-up of the last pulse: the loop happened to be free, so it was on time")
+            return
+        for k, (t1, t2, r) in enumerate(segs):
+            if r == "Pacing" and t1 - 50 <= tp <= t2 + 50:
+                prev = segs[k - 1][2] if k else None
+                what = (f"interrupted {prev} for {t2 - t1} µs" if prev not in (None, "Waiting", "Pacing")
+                        else f"ran for {t2 - t1} µs")
+                self.zoom_title.setText(f"Close-up of the last pulse: the pacing task {what}, sent the pulse "
+                                        f"{fmt_us(err)} late, then handed the CPU back")
+                break
+
+    def update_checks(self, snap, o, st, mode, since, loop, segs, ref):
+        c = self.checks
+        perr_max = int(st.get("perr", "0/0").split("/")[1] or 0)
+        slat_max = int(st.get("slat", "0/0").split("/")[1] or 0)
+        info = [(t, l) for t, l in snap["all_info"] if t >= since]
+        reboots = [l for t, l in info if l.startswith("I hello") and t > 1.0]
+        restarts = [l for t, l in info if l.startswith("W restarted")]
+        sensed = any(m[1] in ("VS", "AS") and m[0] >= since for m in snap["markers"])
+
+        if o["pauses"]:
+            n = o["pauses"]
+            c["pause"].set("bad", f"No beat for {o['longest_gap']:.1f} s ({n} time{'s' if n > 1 else ''}). "
+                                  "A real patient could faint.")
+        else:
+            c["pause"].set("ok", f"Longest gap between beats: {o['longest_gap']:.1f} s (limit 2 s)"
+                           if o["longest_gap"] else "No gaps over 2 s")
+        if not o["paced"] and not o["atrial_paced"]:
+            c["late"].set("na", "No pulses needed yet")
+        elif perr_max > LATE_LIMIT_US:
+            c["late"].set("bad", f"A pulse went out {fmt_us(perr_max)} late (limit 1 ms)")
+        else:
+            c["late"].set("ok", f"Worst pulse was {fmt_us(perr_max)} late (limit 1 ms)")
+        if not sensed:
+            c["notice"].set("na", "The heart hasn't beaten on its own yet")
+        elif slat_max > NOTICE_LIMIT_US:
+            c["notice"].set("bad", f"A beat waited {fmt_us(slat_max)} before the board looked at it")
+        else:
+            c["notice"].set("ok", f"Every beat noticed within {fmt_us(slat_max)}")
+        c["danger"].set("bad" if o["r_on_t"] else "ok",
+                        f"{o['r_on_t']} pulse(s) hit the recovery phase. This can trigger a deadly rhythm"
+                        if o["r_on_t"] else "No pulse landed in the heart's recovery phase")
+        c["wasted"].set("warn" if o["no_capture"] else "ok",
+                        f"{o['no_capture']} pulse(s) came right after a natural beat and did nothing"
+                        if o["no_capture"] else "Every pulse made the heart beat")
+        if reboots:
+            c["alive"].set("bad", "The software froze; the watchdog rebooted the board. No pulses meanwhile")
+        elif restarts:
+            c["alive"].set("ok", "A stuck job was restarted after about 1 s. Pacing never stopped")
+        else:
+            c["alive"].set("ok", "No freezes, no reboots")
+
+        # verdict: the worst failing check, with the reason when the software explains it
+        stuck = ""
+        if loop and segs:
+            longest = max(((t2 - t1, r) for t1, t2, r in segs if r not in ("Waiting", "Pacing") and t2 > ref - 10e6),
+                          default=(0, None))
+            if longest[0] > 200_000:
+                stuck = f" The super-loop was stuck in {longest[1]} for {longest[0] / 1e6:.1f} s, so it couldn't pace."
+        span = snap["now"] - since
+        if span < 2:
+            self.verdict("wait", "Watching...", "Give it a few seconds to judge.")
+        elif reboots:
+            self.verdict("bad", "Problem: the pacemaker froze and rebooted",
+                         "A software bug stopped everything. The watchdog restarted the chip, "
+                         "but the heart got no pulses meanwhile.")
+        elif o["r_on_t"]:
+            self.verdict("bad", "Danger: a pulse hit the heart at the wrong moment",
+                         "It landed in the recovery phase of a natural beat, which can start a deadly rhythm." + stuck)
+        elif o["pauses"]:
+            self.verdict("bad", f"Problem: the heart went {o['longest_gap']:.1f} s without a beat",
+                         "The pacemaker did not fill in the missing beats in time." + stuck)
+        elif mode == "off":
+            self.verdict("warn", "The pacemaker is switched off", "Nothing protects the heart. Choose a mode under Try it.")
+        elif perr_max > LATE_LIMIT_US or slat_max > NOTICE_LIMIT_US:
+            self.verdict("warn", "Working, but pulses are late",
+                         f"Worst pulse was {fmt_us(perr_max)} late. No harm yet, but a longer job would cause a pause." + stuck)
+        elif o["no_capture"]:
+            self.verdict("warn", "Working, but some pulses are wasted",
+                         "Pulses came right after natural beats. Expected in the fixed-rate test.")
+        elif o["paced"] or o["atrial_paced"]:
+            extra = " A stuck job was restarted without disturbing pacing." if restarts else ""
+            self.verdict("ok", "The pacemaker is doing its job",
+                         f"Every missing beat was filled in on time (worst {fmt_us(perr_max)} late). "
+                         f"Nothing dangerous in the last {span:.0f} s." + extra)
+        else:
+            self.verdict("ok", "The heart is fine on its own, and the pacemaker is correctly staying quiet",
+                         "No pulses were needed. The board noticed every beat.")
+
+    def verdict(self, state, title, detail):
+        dot = {"ok": ECG, "warn": WARN, "bad": "#ffffff", "wait": MUTED}[state]
+        bg = ALARM if state == "bad" else CARD
+        border = {"ok": HAIR, "warn": WARN, "bad": ALARM, "wait": HAIR}[state]
+        self.banner.setStyleSheet(f"QFrame#banner {{ background: {bg}; border: 1px solid {border}; border-radius: 12px; }}")
+        light = "#ffe9e9" if state == "bad" else None
+        self.v_title.setText(f'<span style="color:{dot}">●</span>&nbsp;&nbsp;{title}')
+        self.v_title.setStyleSheet(f"color: {'#ffffff' if state == 'bad' else TXT}")
+        self.v_detail.setText(detail)
+        self.v_detail.setStyleSheet(f"color: {light or TXT2}")
+        self.since.setStyleSheet(f"color: {light or MUTED}")
+
+
+HELP_TEXT = """What a pacemaker does
+A heart beats because of an electrical signal. When that signal is missing or too slow, a pacemaker sends a small pulse so the heart beats anyway. Its rule: if a beat is late, pulse on time. Never pulse right after the heart beat, and never during the heart's recovery phase.
+
+What you are looking at
+• Top bar: the verdict, in one sentence.
+• Is it working?: six checks. Green tick = fine, red cross = problem. Hover a check for why it matters.
+• The patient's heart: a simulated ECG. Green is the heart, blue lines are pacemaker pulses. The text above it says what this patient needs.
+• Inside the board: how a heartbeat travels through the STM32, and what its CPU did, measured on the board.
+
+The experiment
+Set Busy with work to 80 % and press Doctor downloads ECG.
+• FreeRTOS: the pacing task interrupts the download for about 0.04 ms, sends the pulse and lets the download carry on. Everything stays green.
+• Super-loop: the loop is stuck in the download for 3 s. Beats wait in the inbox, the pulse is overdue, the heart pauses, and the verdict turns red.
+
+Freeze the analysis shows the safety net: FreeRTOS restarts the stuck task while pacing continues; the super-loop freezes until the watchdog reboots the chip."""
+
+
+STYLE = f"""
+QMainWindow {{ background: {BG}; }}
+QFrame#card {{ background: {CARD}; border: 1px solid {HAIR}; border-radius: 12px; }}
+QComboBox, QSpinBox {{ background: {RAISED}; color: {TXT}; border: 1px solid {HAIR};
+    border-radius: 8px; padding: 0 8px; min-height: 32px; }}
+QSpinBox {{ padding-right: 24px; }}
+QComboBox:hover, QSpinBox:hover {{ border-color: rgba(237,237,237,0.18); }}
+QComboBox:focus, QSpinBox:focus {{ border-color: {ECG}; }}
+QComboBox QAbstractItemView {{ background: {RAISED}; color: {TXT}; border: 1px solid {HAIR};
+    selection-background-color: #2e2e31; outline: 0; }}
+QPushButton {{ background: {RAISED}; color: {TXT}; border: 1px solid {HAIR}; border-radius: 8px;
+    padding: 0 12px; min-height: 34px; }}
+QPushButton:hover {{ background: #2a2a2d; }}
+QPushButton:pressed {{ background: #1e1e20; }}
+QPushButton:focus {{ border-color: {ECG}; }}
+QPushButton#segL {{ border-top-right-radius: 0; border-bottom-right-radius: 0; }}
+QPushButton#segR {{ border-top-left-radius: 0; border-bottom-left-radius: 0; border-left: none; }}
+QPushButton:checked {{ background: {TXT}; color: {BG}; border-color: {TXT}; }}
+QCheckBox {{ color: {TXT2}; spacing: 8px; min-height: 28px; }}
+QCheckBox::indicator {{ width: 16px; height: 16px; border: 1px solid rgba(237,237,237,0.28);
+    border-radius: 4px; background: {RAISED}; }}
+QCheckBox::indicator:checked {{ background: {ECG}; border-color: {ECG}; }}
+QSlider::groove:horizontal {{ height: 4px; background: {RAISED}; border-radius: 2px; }}
+QSlider::sub-page:horizontal {{ background: {TXT2}; border-radius: 2px; }}
+QSlider::handle:horizontal {{ background: {TXT}; width: 14px; margin: -5px 0; border-radius: 7px; }}
+QListWidget {{ background: {DEEP}; color: {TXT2}; border: 1px solid {HAIR}; border-radius: 8px; padding: 6px; }}
+QListWidget::item {{ padding: 2px 0; }}
+QToolTip {{ background: {RAISED}; color: {TXT}; border: 1px solid {HAIR}; padding: 6px; }}
+"""
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", default="/dev/ttyACM0")
-    ap.add_argument("--scenario", default="brady", choices=SCENARIOS)
+    ap.add_argument("--scenario", default="block", choices=SCENARIOS)
     ap.add_argument("--screenshot", help="save a PNG after N seconds and quit: file.png:N")
     ap.add_argument("--story", help="record the RTOS-vs-super-loop story as a GIF: out.gif")
-    ap.add_argument("--demo", help="scripted demo: loop | rtos (80%% load + download at 4 s), bug-loop | bug-rtos (hang at 4 s), ddd")
+    ap.add_argument("--demo", help="scripted demo: loop | rtos (80%% load + download at 4 s), "
+                                   "bug-loop | bug-rtos (freeze at 4 s), ddd")
     a = ap.parse_args()
     app = QtWidgets.QApplication(sys.argv)
     app.setStyle("Fusion")
     pal = QtGui.QPalette()
-    for role, col in [(QtGui.QPalette.Window, "#121820"), (QtGui.QPalette.WindowText, "#c8d0d8"),
-                      (QtGui.QPalette.Base, "#0b0f14"), (QtGui.QPalette.AlternateBase, "#121820"),
-                      (QtGui.QPalette.Text, "#c8d0d8"), (QtGui.QPalette.Button, "#1c242e"),
-                      (QtGui.QPalette.ButtonText, "#c8d0d8"), (QtGui.QPalette.Highlight, "#3ddc84"),
-                      (QtGui.QPalette.HighlightedText, "#0b0f14")]:
+    for role, col in [(QtGui.QPalette.Window, BG), (QtGui.QPalette.WindowText, TXT),
+                      (QtGui.QPalette.Base, CARD), (QtGui.QPalette.AlternateBase, RAISED),
+                      (QtGui.QPalette.Text, TXT), (QtGui.QPalette.Button, RAISED),
+                      (QtGui.QPalette.ButtonText, TXT), (QtGui.QPalette.Highlight, "#2e3a33"),
+                      (QtGui.QPalette.HighlightedText, TXT), (QtGui.QPalette.ToolTipBase, RAISED),
+                      (QtGui.QPalette.ToolTipText, TXT)]:
         pal.setColor(role, QtGui.QColor(col))
     app.setPalette(pal)
+    app.setFont(font(13))
+    app.setStyleSheet(STYLE)
     sess = Session(a.port, a.scenario)
     # Put the board in the state the controls show (it may still be in another mode).
     for c in ("sched rtos", "load 0", "mode vvi", "lrl 60", "magnet 0", "reset"):
         sess.cmd(c)
     w = Monitor(sess, a.scenario)
+    if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+        w.resize(1880, 1000)
+    else:                                  # fit the screen, title bar included
+        g = app.primaryScreen().availableGeometry()
+        w.resize(min(1880, g.width() - 24), min(1000, g.height() - 48))
     w.show()
     if a.demo == "ddd":
-        w.mode.setCurrentText("ddd")
+        w.mode.setCurrentIndex(1)
     elif a.demo:
-        w.sched.setCurrentIndex(1 if a.demo.endswith("loop") else 0)
+        w.set_sched(1 if a.demo.endswith("loop") else 0)
         w.load.setValue(50 if a.demo.startswith("bug") else 80)
         job = "hang diag" if a.demo.startswith("bug") else "upload"
         QtCore.QTimer.singleShot(4000, lambda: sess.cmd(job, wait=0))
     if a.story:
         frames = []
         steps = [
-            (0.0,  None, "FreeRTOS. Patient: complete heart block. Board CPU 80 % busy with analysis."),
-            (4.0,  "upload", "FreeRTOS: doctor downloads an ECG episode (3 s job). Pacing stays on time."),
+            (0.0,  None, "FreeRTOS. Patient: complete heart block. The board is 80 % busy with analysis."),
+            (4.0,  "upload", "FreeRTOS: the doctor downloads an ECG (3 s job). Pacing interrupts it and stays on time."),
             (10.0, "sched loop", "Same code as a super-loop (no RTOS), same load..."),
-            (12.5, "upload", "Super-loop: the download blocks everything. No pacing until it ends."),
+            (12.5, "upload", "Super-loop: the download blocks everything. No pulse until it ends."),
             (21.0, None, None),
         ]
         w.load.setValue(80)
-        def at(t, c, text):
+
+        def at(c, text):
             if c is None and text is None:
                 save(); return
             if c == "sched loop":
-                w.sched.setCurrentIndex(1)
+                w.set_sched(1)
             elif c:
                 sess.cmd(c, wait=0)
             w.caption.setText(text); w.caption.show()
         for t, c, text in steps:
-            QtCore.QTimer.singleShot(int(t * 1000), lambda t=t, c=c, text=text: at(t, c, text))
-        grab = QtCore.QTimer(); grab.timeout.connect(lambda: frames.append(w.grab().toImage().scaledToWidth(960, QtCore.Qt.SmoothTransformation)))
+            QtCore.QTimer.singleShot(int(t * 1000), lambda c=c, text=text: at(c, text))
+        grab = QtCore.QTimer()
+        grab.timeout.connect(lambda: frames.append(w.grab().toImage().scaledToWidth(1100, QtCore.Qt.SmoothTransformation)))
         grab.start(125)
+
         def save():
             grab.stop()
             from PIL import Image
@@ -360,7 +1004,7 @@ def main():
                 q = q.convertToFormat(QtGui.QImage.Format_RGB888)
                 b = q.bits(); b.setsize(q.byteCount())
                 im = Image.frombuffer("RGB", (q.width(), q.height()), bytes(b), "raw", "RGB", q.bytesPerLine())
-                imgs.append(im.quantize(colors=64))
+                imgs.append(im.quantize(colors=128, dither=Image.Dither.NONE))   # no dither: text stays sharp
             imgs[0].save(a.story, save_all=True, append_images=imgs[1:], duration=125, loop=0, optimize=True)
             sess.cmd("sched rtos"); sess.cmd("load 0")
             app.quit()

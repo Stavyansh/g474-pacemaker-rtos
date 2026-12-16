@@ -10,6 +10,8 @@
  * Task numbers are mapped to names by the "N" line from cpu_report().
  */
 #include "trace.h"
+#include "FreeRTOS.h"
+#include "task.h"
 #include "link.h"
 #include <stdio.h>
 
@@ -26,6 +28,14 @@ void trace_switch_in(unsigned long task_id)
   ring[h].id = (uint8_t)task_id;
   __asm volatile("" ::: "memory");       /* entry written before head moves */
   head = n;
+}
+
+void trace_step(unsigned long step)
+{
+  /* The scheduler hook writes the same ring; masking PendSV keeps one writer at a time. */
+  taskENTER_CRITICAL();
+  trace_switch_in(step);
+  taskEXIT_CRITICAL();
 }
 
 void trace_drain(void)

@@ -21,7 +21,7 @@
 #include <string.h>
 #include <stdlib.h>
 
-#define FW_VERSION "0.7.0"
+#define FW_VERSION "0.8.0"
 
 #define PRIO_PACE       (configMAX_PRIORITIES - 1)
 #define PRIO_MONITOR    (configMAX_PRIORITIES - 2)
@@ -297,17 +297,25 @@ static void superloop_task(void *arg)
     unsigned n_tel = 0;
     while (sched == SCHED_LOOP) {
       iwdg_kick();                          /* the loop itself is the only sign of life */
-      if (pacer_pending) pacer_service();
+      /* Each step is marked in the trace only when it has work, so the monitor
+         can show which step the loop is stuck in; polling itself is STEP_POLL. */
+      if (pacer_pending) { trace_step(STEP_PACE); pacer_service(); trace_step(STEP_POLL); }
       uint32_t now = us_now();
       if (now - t_tel >= 100000u)  {
         t_tel += 100000u; n_tel++;
-        trace_drain();
+        trace_step(STEP_TELEM);
         if (n_tel % 5u == 0u) telemetry_step();
         if (n_tel % 10u == 0u) cpu_report();
+        trace_step(STEP_POLL);
+        trace_drain();
       }
-      if (now - t_diag >= DIAG_PERIOD_MS * 1000u) { t_diag += DIAG_PERIOD_MS * 1000u; diag_step(); }
-      if (upload_req) { upload_req = 0; upload_job(); }
-      if (link_get_line(&l, 0)) handle_command(&l);
+      if (now - t_diag >= DIAG_PERIOD_MS * 1000u) {
+        t_diag += DIAG_PERIOD_MS * 1000u;
+        trace_step(STEP_DIAG); trace_drain();   /* tell the monitor before a long (or hung) step */
+        diag_step(); trace_step(STEP_POLL);
+      }
+      if (upload_req) { upload_req = 0; trace_step(STEP_UPLOAD); trace_drain(); upload_job(); trace_step(STEP_POLL); }
+      if (link_get_line(&l, 0)) { trace_step(STEP_CMD); handle_command(&l); trace_step(STEP_POLL); }
     }
   }
 }

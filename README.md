@@ -55,12 +55,23 @@ An honest note: because beats are timestamped in the interrupt and handled befor
 
 ![DDD pacing in heart block: every atrial beat is sensed and the ventricle follows 180 ms later](media/ddd_block.png)
 
-### Seeing the scheduler
-The board records every context switch (time and task, through FreeRTOS's `traceTASK_SWITCHED_IN` hook) and sends them about 75 times a second. The monitor draws them as a timeline: which task the CPU was running, and a 3 ms zoom on the latest pace.
+### The live monitor
+Built to be read by someone who has never seen a pacemaker:
 
-![Task timeline: the analysis and download tasks share the CPU; at each pace the pace task cuts in for about 40 µs](media/timeline_rtos.png)
+- **A verdict at the top**, in one sentence: "The pacemaker is doing its job" or "Problem: the heart went 2.4 s without a beat", with the reason.
+- **"Is it working?"**: six checks (no pauses, pulses on time, beats noticed quickly, no pulse at a dangerous moment, no wasted pulses, no freeze or reboot), each with the measured value.
+- **The patient's heart**: the ECG, plus what this patient needs and what a working pacemaker should do for them.
+- **Inside the board**: a live diagram of how a heartbeat travels through the STM32, and what the CPU did, from the board's own trace.
 
-In the zoom, the analysis task is running when the pacing deadline arrives. The pace task takes over at once, paces, and gives the CPU back about 40 µs later. In super-loop mode the timeline is a single bar: there are no tasks to switch between.
+Under FreeRTOS, the diagram shows the interrupt waking the pacing task, which interrupts whatever lower-priority job is running:
+
+![Monitor under FreeRTOS: all checks green while a download runs; the close-up shows the pacing task interrupting the download for 42 µs](media/monitor_rtos.png)
+
+In super-loop mode it becomes a ring of steps. The board marks which step the loop is in, so you can watch it sit in the 3 s download while a beat waits in the inbox and the pulse goes overdue:
+
+![Monitor in super-loop mode: stuck in the ECG download, pulse overdue, heart paused for 2.4 s, verdict red](media/monitor_loop.png)
+
+The CPU view comes from a context-switch trace (FreeRTOS's `traceTASK_SWITCHED_IN` hook, plus step markers in the super-loop), sent about 75 times a second.
 
 ### Safety features
 - **Task watchdog:** every task checks in. A hung low-priority task is deleted and restarted; a hung critical task stops the watchdog kicks, so the chip resets in 4 s.
@@ -101,7 +112,7 @@ Only the Nucleo board is needed: USART2 over the ST-LINK USB at 921600 baud, LED
 | `firmware/pacemaker/Src/app.c` | tasks, super-loop mode, task watchdog, commands |
 | `firmware/pacemaker/Src/safety.c` | hardware watchdog, CPU report, fault reports |
 | `firmware/pacemaker/Src/link.c` | USART link, 1 µs timestamps |
-| `firmware/pacemaker/Src/trace.c` | context-switch trace for the timeline |
+| `firmware/pacemaker/Src/trace.c` | context-switch and loop-step trace for the monitor |
 | `firmware/tests/` | unit tests for `pacer.c` on the PC |
 | `host/heart.py` | simulated heart |
 | `host/viewer.py` | live monitor |

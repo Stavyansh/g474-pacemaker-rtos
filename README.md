@@ -60,7 +60,7 @@ Built to be read by someone who has never seen a pacemaker:
 
 - **A status at the top**, with the reason in one sentence: **Operational** (every check passes), **Degraded** (still pacing, but late or wasteful), **Not operational** (the heart went unprotected, e.g. "the heart went 2.4 s without a beat") or **Off**.
 - **Status card**: the same status, above six checks (no pauses, pulses on time, beats noticed quickly, no pulse at a dangerous moment, no wasted pulses, no freeze or reboot), each with the measured value.
-- **The patient's heart**: a drawing whose chambers squeeze on each beat (green when the heart started it, blue when a pulse did; the broken relay shows heart block), the ECG, and what this patient needs.
+- **The patient's heart**: a block diagram of how a beat travels (natural pacemaker, top chambers, relay, pumping chambers) and where the pacemaker joins in. Each block lights up as it fires: green when the heart started the beat, blue when a pulse did. In heart block the relay is marked as blocked. Beside it: the ECG and what this patient needs.
 - **Timing lanes under the ECG**, like the marker channel on a real pacemaker programmer: the moments a pulse would be dangerous, and the pacemaker's countdown. The countdown restarts when the heart beats and sends a pulse when it runs out. Its position comes from the board's own timestamps, and it continues past "now" to show when the next pulse is due.
 - **Inside the board**: a live diagram of how a heartbeat travels through the STM32, and what the CPU did, from the board's own trace.
 - **Response times**: how long each step took for the last beat and the last pulse, on a log scale with the 1 ms limit, and how late every pulse was over the last minute.
@@ -78,9 +78,9 @@ The monitor can run the same test twice on the board, once under FreeRTOS and on
 
 | Test | FreeRTOS | Super-loop |
 |---|---|---|
-| Heart block, 80 % load, 3 s download | every pulse on time, worst 10 µs late | heart went 2.4 s without a beat; worst pulse 67 ms late |
-| Heart block, 50 % load, analysis code freezes | pacing never stopped, worst 10 µs late; only the frozen task was restarted (1.1 s) | whole board froze; watchdog reboot after 4.1 s; heart went 2.4 s without a beat |
-| Healthy heart, 80 % load, 3 s download | all 12 beats noticed, each within 11 µs | missed 2 of 12 beats; one noticed 411 ms late |
+| Heart block, 80 % load, 3 s download | every pulse on time, worst 10 µs late | heart went 2.4 s without a beat; worst pulse 69 ms late |
+| Heart block, 50 % load, analysis code freezes | pacing never stopped, worst 10 µs late; only the frozen task was restarted (1.0 s) | whole board froze; watchdog reboot after 4.2 s; heart went 2.4 s without a beat |
+| Healthy heart, 80 % load, 3 s download | all 12 beats noticed, each within 11 µs | missed 2 of 12 beats; one noticed 516 ms late |
 
 **1. A long job (the doctor's ECG download)**
 
@@ -150,7 +150,7 @@ Only the Nucleo board is needed: USART2 over the ST-LINK USB at 921600 baud, LED
 | `firmware/pacemaker/Src/trace.c` | context-switch and loop-step trace for the monitor |
 | `firmware/tests/` | unit tests for `pacer.c` on the PC |
 | `host/heart.py` | simulated heart |
-| `host/visuals.py` | heart drawing, response times, side-by-side replay |
+| `host/visuals.py` | heart block diagram, response times, side-by-side replay |
 | `host/theme.py` | colours, fonts and number format shared by the monitor views |
 | `host/viewer.py` | live monitor |
 

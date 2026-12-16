@@ -1,7 +1,7 @@
 """Extra views for the monitor.
 
-HeartView      a drawing of the heart whose chambers squeeze on each beat, with the
-               natural wiring, the pacemaker and its leads
+HeartView      the heart as blocks: natural pacemaker, top chambers, relay, pumping
+               chambers and the pacemaker; a block lights up when it fires
 ResponseTimes  how long each step of a beat's and a pulse's trip took (log scale)
 make_clip /    the same experiment recorded under FreeRTOS and as a super-loop,
 ReplayWindow   played back side by side
@@ -83,14 +83,14 @@ def pairs(spans, y):
 # ------------------------------------------------------------------ heart
 
 class HeartView(QtWidgets.QWidget):
-    """The patient's heart. Colour shows who started the last beat: green the heart, blue the pacemaker."""
+    """The heart as blocks: how a beat's signal travels, and where the pacemaker joins in.
+    A block lights up when it fires: green when the heart started the beat, blue when a pulse did."""
     W, H = 300, 392
-    DEVICE = QtCore.QRectF(8, 14, 56, 38)
-    RA = QtCore.QRectF(80, 58, 96, 78)
-    LA = QtCore.QRectF(186, 58, 96, 78)
-    SA, AV, BUNDLE_END = QtCore.QPointF(100, 78), QtCore.QPointF(182, 142), QtCore.QPointF(188, 312)
-    BREAK = QtCore.QPointF(183, 154)
-    V_TIP, A_TIP = QtCore.QPointF(148, 300), QtCore.QPointF(112, 106)
+    SA = QtCore.QRectF(12, 14, 180, 56)
+    TOP = QtCore.QRectF(12, 98, 180, 56)
+    RELAY = QtCore.QRectF(12, 182, 180, 56)
+    PUMP = QtCore.QRectF(12, 266, 180, 64)
+    PM = QtCore.QRectF(204, 140, 94, 56)
 
     def __init__(self, caption=True):
         super().__init__()
@@ -103,117 +103,91 @@ class HeartView(QtWidgets.QWidget):
         self.beats, self.now, self.conducts, self.leads, self.off = beats, now, conducts, leads, off
         self.update()
 
-    def ventricles(self):
-        p = QtGui.QPainterPath()
-        p.moveTo(82, 146); p.lineTo(280, 146)
-        p.cubicTo(292, 226, 246, 300, 188, 340)
-        p.cubicTo(126, 306, 72, 232, 82, 146)
-        return p
+    @staticmethod
+    def glow(t_ev, now, fade=0.3):
+        if t_ev is None or now < t_ev:
+            return 0.0
+        return math.exp(-(now - t_ev) / fade)
+
+    def block(self, p, r, title, sub, light, col, border=None):
+        p.setPen(QtGui.QPen(qcol(border or TXT2, 110 if border is None else 255), 1.2))
+        p.setBrush(mix(RAISED, col, 0.55 * light))
+        p.drawRoundedRect(r, 10, 10)
+        p.setPen(qcol(TXT)); p.setFont(font(13, weight=QtGui.QFont.Medium))
+        p.drawText(r.adjusted(12, 8, -8, 0), QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop, title)
+        p.setPen(qcol(border if border not in (None, PACE) else TXT2)); p.setFont(font(11))
+        p.drawText(r.adjusted(12, 0, -8, -8), QtCore.Qt.AlignLeft | QtCore.Qt.AlignBottom, sub)
 
     @staticmethod
-    def pulse(ev, now, fade=0.28):
-        """(colour weight, squeeze 0..1) for the chamber whose last event is ev."""
-        if ev is None or ev.kind == "X":
-            return 0.0, 0.0
-        dt = now - ev.t
-        if dt < 0:
-            return 0.0, 0.0
-        return math.exp(-dt / fade), (math.sin(math.pi * dt / 0.35) if dt < 0.35 else 0.0)
+    def arrow(p, a, b, col, dashed=False, alpha=150):
+        pen = QtGui.QPen(qcol(col, alpha), 1.6, QtCore.Qt.DashLine if dashed else QtCore.Qt.SolidLine)
+        p.setPen(pen); p.drawLine(a, b)
+        d = b - a; n = math.hypot(d.x(), d.y()) or 1
+        ux, uy = d.x() / n, d.y() / n
+        p.setPen(QtCore.Qt.NoPen); p.setBrush(qcol(col, alpha))
+        p.drawPolygon(QtGui.QPolygonF([b, QtCore.QPointF(b.x() - 8 * ux - 4 * uy, b.y() - 8 * uy + 4 * ux),
+                                       QtCore.QPointF(b.x() - 8 * ux + 4 * uy, b.y() - 8 * uy - 4 * ux)]))
 
     def paintEvent(self, _):
         p = QtGui.QPainter(self); p.setRenderHint(QtGui.QPainter.Antialiasing)
-        H = self.H if self.show_caption else self.H - 40
+        H = self.H if self.show_caption else 340
         s = min(self.width() / self.W, self.height() / H)
         p.translate((self.width() - self.W * s) / 2, (self.height() - H * s) / 2); p.scale(s, s)
         now = self.now
         a_ev = last_of(self.beats, A_KINDS, now)
         v_ev = last_of(self.beats, V_KINDS, now)
-        outline = QtGui.QPen(qcol(TXT2, 90), 1.5)
+        P = QtCore.QPointF
+        natural_a = a_ev.t if a_ev is not None and a_ev.kind == "P" else None
+        paced_a = a_ev.t if a_ev is not None and a_ev.kind == "AP" else None
+        v_paced = v_ev is not None and v_ev.kind in ("VP", "X")
+        relay_t = v_ev.t if v_ev is not None and v_ev.kind == "N" else None
+        pulse_t = max([t for t in (v_ev.t if v_paced else None, paced_a) if t is not None], default=None)
 
-        def tint(ev):
-            return PACE if ev is not None and ev.kind in ("VP", "AP") else ECG
-
-        # chambers
-        ia, sa = self.pulse(a_ev, now)
-        for r in (self.RA, self.LA):
-            k = 1 - 0.06 * sa
-            rr = QtCore.QRectF(0, 0, r.width() * k, r.height() * k); rr.moveCenter(r.center())
-            p.setPen(outline); p.setBrush(mix(RAISED, tint(a_ev), 0.6 * ia))
-            p.drawRoundedRect(rr, 30, 30)
-        iv, sv = self.pulse(v_ev, now)
-        p.save()
-        c = QtCore.QPointF(182, 230); k = 1 - 0.05 * sv
-        p.translate(c); p.scale(k, k); p.translate(-c)
-        p.setPen(outline); p.setBrush(mix(RAISED, tint(v_ev), 0.6 * iv))
-        p.drawPath(self.ventricles())
-        p.setPen(QtGui.QPen(qcol(TXT2, 70), 1.5)); p.drawLine(QtCore.QPointF(182, 148), QtCore.QPointF(188, 326))
-        p.restore()
-
-        # the heart's own wiring: natural pacemaker -> relay -> pumping chambers
-        wire = QtGui.QPen(qcol(ECG, 110), 2)
-        p.setPen(wire); p.drawLine(self.SA, self.AV)
+        # arrows down the heart's own path
+        cx = self.SA.center().x()
+        self.arrow(p, P(cx, self.SA.bottom()), P(cx, self.TOP.top() - 2), ECG)
+        self.arrow(p, P(cx, self.TOP.bottom()), P(cx, self.RELAY.top() - 2), ECG)
         if self.conducts:
-            p.drawLine(self.AV, self.BUNDLE_END)
+            self.arrow(p, P(cx, self.RELAY.bottom()), P(cx, self.PUMP.top() - 2), ECG)
         else:
-            p.drawLine(QtCore.QPointF(184, 166), self.BUNDLE_END)
+            p.setPen(QtGui.QPen(qcol(MUTED, 120), 1.6, QtCore.Qt.DotLine))
+            p.drawLine(P(cx, self.RELAY.bottom()), P(cx, self.PUMP.top() - 2))
+            m = P(cx, (self.RELAY.bottom() + self.PUMP.top()) / 2)
             p.setPen(QtGui.QPen(qcol(WARN), 2.2))
-            b = self.BREAK
-            p.drawLine(b + QtCore.QPointF(-5, -5), b + QtCore.QPointF(5, 5))
-            p.drawLine(b + QtCore.QPointF(-5, 5), b + QtCore.QPointF(5, -5))
-        for pt, on in ((self.SA, a_ev is not None and a_ev.kind == "P" and now - a_ev.t < 0.15), (self.AV, False)):
-            p.setPen(QtCore.Qt.NoPen); p.setBrush(qcol(ECG, 255 if on else 150))
-            p.drawEllipse(pt, 5, 5)
-
-        # a signal travelling along the wiring
-        p.setPen(QtCore.Qt.NoPen)
-        if a_ev is not None and a_ev.kind == "P":
-            dt = now - a_ev.t
-            if 0 <= dt < 0.12:
-                p.setBrush(qcol(ECG)); p.drawEllipse(self.SA + (self.AV - self.SA) * (dt / 0.12), 4, 4)
-            elif not self.conducts and 0.12 <= dt < 0.45:
-                p.setPen(QtGui.QPen(qcol(WARN, int(255 * (1 - (dt - 0.12) / 0.33))), 2)); p.setBrush(QtCore.Qt.NoBrush)
-                p.drawEllipse(self.BREAK, 9, 9); p.setPen(QtCore.Qt.NoPen)
-        if v_ev is not None and v_ev.kind == "N":
-            dt = now - v_ev.t
-            if 0 <= dt < 0.1:
-                p.setBrush(qcol(ECG)); p.drawEllipse(self.AV + (self.BUNDLE_END - self.AV) * (dt / 0.1), 4, 4)
-
-        # pacemaker and leads
-        lead_col = MUTED if self.off else PACE
-        flash = v_ev is not None and v_ev.kind in ("VP", "X") and now - v_ev.t < 0.15 or \
-            a_ev is not None and a_ev.kind == "AP" and now - a_ev.t < 0.15
-        p.setPen(QtGui.QPen(qcol(lead_col, 255 if flash else 150), 1.5)); p.setBrush(qcol(RAISED))
-        p.drawRoundedRect(self.DEVICE, 8, 8)
-        p.setPen(QtCore.Qt.NoPen); p.setBrush(qcol(lead_col, 255 if flash else 90))
-        p.drawEllipse(self.DEVICE.center(), 4, 4)
-        lead = QtGui.QPainterPath(QtCore.QPointF(64, 30))
-        lead.cubicTo(100, 14, 130, 30, 130, 62); lead.lineTo(134, 140)
-        lead.cubicTo(138, 200, 140, 260, self.V_TIP.x(), self.V_TIP.y())
-        p.setPen(QtGui.QPen(qcol(lead_col, 170), 2)); p.setBrush(QtCore.Qt.NoBrush); p.drawPath(lead)
-        tips = [(self.V_TIP, v_ev, ("VP", "X"))]
+            p.drawLine(m + P(-6, -6), m + P(6, 6)); p.drawLine(m + P(-6, 6), m + P(6, -6))
+        # pacemaker: pulses the pumping chambers (and, in DDD, the top chambers; it also listens to them)
+        pm_col = MUTED if self.off else PACE
+        pv = P(self.PM.center().x(), self.PM.bottom())
+        p.setPen(QtGui.QPen(qcol(pm_col, 150), 1.6)); p.drawLine(pv, P(pv.x(), self.PUMP.center().y()))
+        self.arrow(p, P(pv.x(), self.PUMP.center().y()), P(self.PUMP.right() + 2, self.PUMP.center().y()), pm_col)
         if self.leads == "av":
-            al = QtGui.QPainterPath(QtCore.QPointF(64, 38))
-            al.cubicTo(92, 34, 110, 56, self.A_TIP.x(), self.A_TIP.y())
-            p.drawPath(al)
-            tips.append((self.A_TIP, a_ev, ("AP",)))
-        for tip, ev, kinds in tips:
-            p.setPen(QtCore.Qt.NoPen); p.setBrush(qcol(lead_col)); p.drawEllipse(tip, 4, 4)
-            if ev is not None and ev.kind in kinds and 0 <= now - ev.t < 0.35:
-                dt = now - ev.t
-                p.setPen(QtGui.QPen(qcol(PACE, int(255 * (1 - dt / 0.35))), 2.5)); p.setBrush(QtCore.Qt.NoBrush)
-                p.drawEllipse(tip, 5 + 70 * dt, 5 + 70 * dt)
+            self.arrow(p, P(self.TOP.right() + 2, self.TOP.center().y() + 10),
+                       P(self.PM.left() - 2, self.PM.top() + 14), pm_col, dashed=True)
+            p.setPen(qcol(MUTED)); p.setFont(font(10))
+            p.drawText(QtCore.QRectF(self.TOP.right() + 4, self.TOP.top() - 4, 100, 14), QtCore.Qt.AlignLeft, "listens")
 
-        # labels
-        p.setFont(font(12)); p.setPen(qcol(TXT2))
-        p.drawText(QtCore.QRectF(0, 54, 72, 18), QtCore.Qt.AlignCenter, "pacemaker")
-        p.drawText(QtCore.QRectF(176, 34, 116, 18), QtCore.Qt.AlignCenter, "top chambers")
-        p.drawText(QtCore.QRectF(192, 206, 90, 36), QtCore.Qt.AlignCenter, "pumping\nchambers")
-        p.setFont(font(11)); p.setPen(qcol(MUTED))
-        p.drawText(QtCore.QRectF(0, 76, 76, 32), QtCore.Qt.AlignRight, "natural\npacemaker")
+        # blocks
+        self.block(p, self.SA, "Natural pacemaker", "starts each beat", self.glow(natural_a, now), ECG)
+        top_col = PACE if paced_a is not None else ECG
+        self.block(p, self.TOP, "Top chambers", "squeeze first", self.glow(a_ev.t if a_ev else None, now), top_col)
         if self.conducts:
-            p.drawText(QtCore.QRectF(194, 150, 90, 16), QtCore.Qt.AlignLeft, "relay")
+            self.block(p, self.RELAY, "Relay", "passes the signal down", self.glow(relay_t, now), ECG)
         else:
-            p.setPen(qcol(WARN)); p.drawText(QtCore.QRectF(194, 146, 100, 16), QtCore.Qt.AlignLeft, "relay blocked")
+            self.block(p, self.RELAY, "Relay", "blocked: signal stops here", 0.0, ECG, border=WARN)
+        pump_t = v_ev.t if v_ev is not None and v_ev.kind != "X" else None
+        pump_col = PACE if v_paced else ECG
+        self.block(p, self.PUMP, "Pumping chambers", "push blood to the body", self.glow(pump_t, now), pump_col)
+        self.block(p, self.PM, "Pacemaker", "off" if self.off else "pulses", self.glow(pulse_t, now, 0.2), PACE,
+                   border=PACE if not self.off else None)
+
+        # a signal dot travelling down the heart's path
+        p.setPen(QtCore.Qt.NoPen); p.setBrush(qcol(ECG))
+        if natural_a is not None and 0 <= now - natural_a < 0.12:
+            k = (now - natural_a) / 0.12
+            p.drawEllipse(P(cx, self.TOP.bottom() + k * (self.RELAY.top() - self.TOP.bottom())), 4, 4)
+        if relay_t is not None and 0 <= now - relay_t < 0.08:
+            k = (now - relay_t) / 0.08
+            p.drawEllipse(P(cx, self.RELAY.bottom() + k * (self.PUMP.top() - self.RELAY.bottom())), 4, 4)
 
         if not self.show_caption:
             return
@@ -233,7 +207,7 @@ class HeartView(QtWidgets.QWidget):
         else:
             text, col = "Last beat: the heart's slow backup rhythm", ECG
         p.setFont(font(14)); p.setPen(qcol(col))
-        p.drawText(QtCore.QRectF(-20, 350, self.W + 40, 36), QtCore.Qt.AlignCenter | QtCore.Qt.TextWordWrap, text)
+        p.drawText(QtCore.QRectF(-20, 346, self.W + 40, 40), QtCore.Qt.AlignCenter | QtCore.Qt.TextWordWrap, text)
 
 
 # ------------------------------------------------------------------ response times

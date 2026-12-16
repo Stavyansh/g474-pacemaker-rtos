@@ -16,7 +16,7 @@ CFLAGS  := $(CPU) $(DEFS) $(INCS) -std=gnu11 -Os -g -Wall -ffunction-sections -f
 LDFLAGS := $(CPU) -Tpacemaker/STM32CubeIDE/STM32G474RETX_FLASH.ld --specs=nano.specs --specs=nosys.specs \
            -Wl,--gc-sections -Wl,-Map=$(BUILD)/pacemaker.map -static -Wl,--start-group -lc -lm -Wl,--end-group
 
-OWN := pacemaker/Src/main.c pacemaker/Src/app.c pacemaker/Src/pacer.c pacemaker/Src/link.c pacemaker/Src/safety.c
+OWN := pacemaker/Src/main.c pacemaker/Src/app.c pacemaker/Src/pacer.c pacemaker/Src/link.c pacemaker/Src/safety.c pacemaker/Src/trace.c
 
 SRCS := \
   pacemaker/Src/app_freertos.c \
@@ -56,6 +56,7 @@ SRCS := \
   pacemaker/Src/pacer.c \
   pacemaker/Src/app.c \
   pacemaker/Src/safety.c \
+  pacemaker/Src/trace.c \
   pacemaker/STM32CubeIDE/Application/User/syscalls.c \
   pacemaker/STM32CubeIDE/Application/User/sysmem.c
 ASRC := pacemaker/STM32CubeIDE/Application/Startup/startup_stm32g474retx.s

@@ -45,7 +45,7 @@ for c in ("sched rtos", "load 0", "mode vvi", "lrl 60", "magnet 0", "reset"):
 cmd("load 50")
 got = grab(3.2)
 cpu = [parse_kv(l) for _, l in got if l.startswith("C ")][-1]
-check("T1 CPU per task at load 50", 380 <= cpu.get("diag", 0) <= 550 and cpu.get("IDLE", 0) >= 400,
+check("T1 CPU per task at load 50", 450 <= cpu.get("diag", 0) <= 530 and cpu.get("IDLE", 0) >= 400,
       f"diag {cpu.get('diag', 0)/10:.1f} %, idle {cpu.get('IDLE', 0)/10:.1f} %, pace {cpu.get('pace', 0)/10:.1f} %")
 
 # T2 stack headroom

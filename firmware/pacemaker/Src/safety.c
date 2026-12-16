@@ -91,6 +91,14 @@ void cpu_report(void)
   sline[slen++] = '\n';
   link_write(line, (size_t)len);
   link_write(sline, (size_t)slen);
+
+  /* Task numbers -> names, for the context-switch trace ("K" lines). */
+  int nlen = snprintf(sline, sizeof sline, "N");
+  for (UBaseType_t i = 0; i < n && nlen < (int)sizeof sline - 24; i++)
+    nlen += snprintf(sline + nlen, sizeof sline - (size_t)nlen, " %u=%s",
+                     (unsigned)ts[i].xTaskNumber, ts[i].pcTaskName);
+  sline[nlen++] = '\n';
+  link_write(sline, (size_t)nlen);
 }
 
 /* ---------------------------------------------------------- fault reports */

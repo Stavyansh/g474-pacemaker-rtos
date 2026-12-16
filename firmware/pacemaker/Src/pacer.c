@@ -191,6 +191,13 @@ void pacer_init(void)
   BSP_PB_Init(BUTTON_USER, BUTTON_MODE_EXTI);
   HAL_NVIC_SetPriority(EXTI15_10_IRQn, configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY + 1, 0);
 
+  /* Known state (also lets host unit tests start each case clean). */
+  pacer_stats_t z = {0};
+  st = z;
+  pacer_pending = 0;
+  magnet = 0;
+  armed = 0;
+  phase = PH_VA;
   last_v = last_a = us_now();
   raise(PEV_RECONFIG);
 }

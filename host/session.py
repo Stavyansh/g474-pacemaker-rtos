@@ -7,6 +7,7 @@ Two threads:
     heart immediately, so capture / R-on-T is judged at the real arrival time.
 """
 import threading, time, serial
+from collections import deque
 from heart import Heart, SCENARIOS
 
 
@@ -27,7 +28,13 @@ class Session:
         self.pace_results = []     # (host_t, 'capture' | 'R-on-T' | 'no-capture')
         self.stats = {}            # latest T line from the board
         self.info = []             # I / R / W / F lines
+        self.bad_lines = 0
+        self.stack_min = {}        # task -> lowest free stack words seen (S lines)
         self.cpu = {}              # CPU % per task (latest C line)
+        self.trace = deque(maxlen=6000)   # (board_us unwrapped, task id) per context switch
+        self.task_names = {}       # task id -> name (N line)
+        self._wrap = 0; self._last_raw = None
+        self.board_sync = None     # (board_us unwrapped, host time) of the latest timestamped line
         self.running = True
         self._threads = [threading.Thread(target=self._heart_loop, daemon=True),
                          threading.Thread(target=self._reader, daemon=True)]
@@ -55,7 +62,17 @@ class Session:
             buf += self.ser.read(max(1, self.ser.in_waiting))   # return as soon as bytes arrive
             while b"\n" in buf:
                 raw, buf = buf.split(b"\n", 1)
-                self._handle(raw.decode(errors="replace").strip())
+                try:
+                    self._handle(raw.decode(errors="replace").strip())
+                except (ValueError, IndexError):
+                    self.bad_lines += 1      # garbled line (USB hiccup): skip it, keep reading
+
+    def _unwrap(self, raw):
+        """Board timer is 32-bit (wraps every 71.6 min): make it monotonic."""
+        if self._last_raw is not None and raw < self._last_raw - (1 << 31):
+            self._wrap += 1 << 32
+        self._last_raw = raw if self._last_raw is None or raw > self._last_raw - (1 << 31) else raw
+        return raw + self._wrap
 
     def _handle(self, line):
         p = line.split()
@@ -64,18 +81,42 @@ class Session:
         t = self.now()
         if p[0] == "M" and len(p) >= 4:
             with self.lock:
-                self.markers.append((t, p[1], int(p[2]), int(p[3])))
+                bt = self._unwrap(int(p[2]))
+                self.markers.append((t, p[1], bt, int(p[3])))
                 if p[1] == "VP":
                     self.pace_results.append((t, self.heart.on_pace(t)))
                 elif p[1] == "AP":
                     self.heart.on_atrial_pace(t)
         elif p[0] == "T":
             d = {"board_t": int(p[1])}
+            with self.lock:
+                self.board_sync = (self._unwrap(int(p[1])), t)
             for kv in p[2:]:
                 k, _, v = kv.partition("=")
                 d[k] = v
             with self.lock:
                 self.stats = d
+        elif p[0] == "K" and len(p) > 2:
+            tb = self._unwrap(int(p[1]))
+            entries = []
+            for tok in p[2:]:
+                if tok[0] == "d":
+                    continue
+                tid, _, dt = tok.partition(":")
+                tb += int(dt)
+                entries.append((tb, int(tid)))
+            with self.lock:
+                self.trace.extend(entries)
+                if entries:
+                    self.board_sync = (tb, t)
+        elif p[0] == "N":
+            names = {}
+            for kv in p[1:]:
+                k, _, v = kv.partition("=")
+                if k.isdigit():
+                    names[int(k)] = v
+            with self.lock:
+                self.task_names = names
         elif p[0] == "C" and len(p) > 2:
             cpu = {}
             for kv in p[2:]:
@@ -84,6 +125,12 @@ class Session:
                     cpu[k] = int(v) / 10.0
             with self.lock:
                 self.cpu = cpu
+        elif p[0] == "S":
+            with self.lock:
+                for kv in p[1:]:
+                    k, _, v = kv.partition("=")
+                    if v.isdigit():
+                        self.stack_min[k] = min(int(v), self.stack_min.get(k, 1 << 30))
         elif p[0] in ("I", "R", "W", "F"):
             with self.lock:
                 self.info.append((t, line))
@@ -111,10 +158,13 @@ class Session:
             o = self.heart.out
             return dict(now=self.now(), beats=list(self.heart.beats[-200:]),
                         markers=list(self.markers[-200:]), stats=dict(self.stats), cpu=dict(self.cpu),
+                        trace=list(self.trace), task_names=dict(self.task_names),
+                        board_now=(self.board_sync[0] + (self.now() - self.board_sync[1]) * 1e6) if self.board_sync else None,
                         outcomes=dict(intrinsic=o.intrinsic, paced=o.paced, no_capture=o.no_capture,
                                       r_on_t=o.r_on_t, pauses=o.pauses, av_synced=o.av_synced, atrial_paced=o.atrial_paced,
                                       longest_gap=o.longest_gap_s),
-                        events=list(o.events[-50:]), info=list(self.info[-20:]))
+                        events=list(o.events[-50:]), info=list(self.info[-20:]),
+                        all_info=list(self.info), stack_min=dict(self.stack_min))
 
     def close(self):
         self.running = False

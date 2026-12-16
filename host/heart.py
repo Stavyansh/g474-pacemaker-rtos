@@ -75,8 +75,11 @@ class Heart:
         self.out = Outcomes()
         self.beats: list[Beat] = []
         self.set_scenario(scenario, t0)
-        self.last_v = t0 - 1.0          # as if a beat happened a second ago
-        self.last_p = t0 - 1.0
+        # Nothing is known about beats before t0 (the board may already be
+        # pacing), so the first ventricular beat is not judged: no pause,
+        # wasted-pace or R-on-T verdict until there is a real beat to measure from.
+        self.last_v: float | None = None
+        self.last_p: float | None = None
         self.next_escape = t0 + 60.0 / scenario.escape_bpm
         self.pending_v = None
 
@@ -90,13 +93,20 @@ class Heart:
             iv += self.rng.uniform(*self.sc.arrest_s)
         return iv
 
+    def _since_v(self, t: float) -> float:
+        return float("inf") if self.last_v is None else t - self.last_v
+
+    def _since_p(self, t: float) -> float:
+        return float("inf") if self.last_p is None else t - self.last_p
+
     def _ventricle_beat(self, t: float, kind: str):
-        gap = t - self.last_v
-        self.out.longest_gap_s = max(self.out.longest_gap_s, gap)
-        if gap > PAUSE_S:
-            self.out.pauses += 1
-            self.out.events.append((t, "PAUSE", gap))
-        if 0.08 <= t - self.last_p <= 0.30:
+        if self.last_v is not None:
+            gap = t - self.last_v
+            self.out.longest_gap_s = max(self.out.longest_gap_s, gap)
+            if gap > PAUSE_S:
+                self.out.pauses += 1
+                self.out.events.append((t, "PAUSE", gap))
+        if 0.08 <= self._since_p(t) <= 0.30:
             self.out.av_synced += 1
         self.last_v = t
         self.next_escape = t + 60.0 / self.sc.escape_bpm
@@ -116,7 +126,7 @@ class Heart:
                 self.beats.append(Beat(t, "P"))
                 self.last_p = t
                 sends.append("A")
-                if self.sc.conducts and t - self.last_v > AV_REFRACTORY_S and self.pending_v is None:
+                if self.sc.conducts and self._since_v(t) > AV_REFRACTORY_S and self.pending_v is None:
                     self.pending_v = t + self.sc.pr_s
                 self.next_sinus = t + self._sinus_interval()
             elif what == "conducted":
@@ -131,7 +141,7 @@ class Heart:
 
     def on_pace(self, t: float) -> str:
         """The pacemaker stimulated the ventricle at time t. Returns the outcome."""
-        dt = t - self.last_v
+        dt = self._since_v(t)
         if dt < REFRACTORY_S:
             self.out.no_capture += 1
             self.out.events.append((t, "NOCAP", dt))
@@ -149,12 +159,12 @@ class Heart:
 
     def on_atrial_pace(self, t: float) -> str:
         """The pacemaker stimulated the atrium at time t (DDD mode)."""
-        if t - self.last_p < REFRACTORY_S:
+        if self._since_p(t) < REFRACTORY_S:
             return "no-capture"
         self.out.atrial_paced += 1
         self.beats.append(Beat(t, "AP"))
         self.last_p = t
         self.next_sinus = t + self._sinus_interval()     # captured atrium resets the sinus node
-        if self.sc.conducts and t - self.last_v > AV_REFRACTORY_S and self.pending_v is None:
+        if self.sc.conducts and self._since_v(t) > AV_REFRACTORY_S and self.pending_v is None:
             self.pending_v = t + self.sc.pr_s
         return "capture"

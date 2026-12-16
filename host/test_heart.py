@@ -56,6 +56,20 @@ def test_atrial_pace_conducts():
     assert h.out.av_synced >= 2
 
 
+def test_first_beat_not_judged():
+    """The board may already be pacing when the heart starts: a pace right
+    after start, or a slow first beat, must not count as wasted or a pause."""
+    h = Heart(SCENARIOS["block"], 0.0, seed=1)
+    assert h.on_pace(0.05) == "capture"
+    assert h.out.no_capture == 0 and h.out.r_on_t == 0
+    h2 = Heart(SCENARIOS["block"], 0.0, seed=1)
+    run(h2, 2.3)                     # first escape beat at 2.4 s: nothing to measure from
+    h2.step(2.5)
+    assert h2.out.pauses == 0
+    run(h2, 5.0)                     # second escape 2.4 s after the first: a real pause
+    assert h2.out.pauses == 1
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

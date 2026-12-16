@@ -144,6 +144,11 @@ standard names. */
 #define portCONFIGURE_TIMER_FOR_RUN_TIME_STATS() /* TIM2 already running */
 #define portGET_RUN_TIME_COUNTER_VALUE()         (*(volatile uint32_t *)0x40000024u)
 #define configCHECK_FOR_STACK_OVERFLOW           2
+/* Context-switch trace for the monitor's task timeline (trace.c). */
+#if !defined(__ASSEMBLER__)
+extern void trace_switch_in(unsigned long task_id);
+#endif
+#define traceTASK_SWITCHED_IN()                  trace_switch_in(pxCurrentTCB->uxTCBNumber)
 /* Section where parameter definitions can be added (for instance, to override default ones in FreeRTOS.h) */
 /* USER CODE END Defines */
 

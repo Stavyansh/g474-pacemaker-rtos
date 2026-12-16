@@ -11,7 +11,7 @@ The heart is simulated on the laptop (hardware-in-the-loop). The laptop sends ev
 ## What the demo shows
 In the GIF, the patient has **complete heart block**: the upper chambers beat, but the signal never reaches the lower chambers, so the patient depends on the pacemaker. The board is 80 % busy with rhythm analysis the whole time.
 
-1. **FreeRTOS:** the doctor downloads an ECG episode (a 2.6 s job). The pacing task has the top priority, so it interrupts the download and paces on time.
+1. **FreeRTOS:** the doctor downloads an ECG episode (a 3 s job). The pacing task has the top priority, so it interrupts the download and paces on time.
 2. **Super-loop (no RTOS):** the same functions are called one after another in a loop. The download cannot be interrupted, so nothing paces for 2.4 s until the patient's own slow backup rhythm kicks in. In a real patient: dizziness or fainting.
 
 ## How it works
@@ -35,10 +35,12 @@ flowchart LR
 
 | Same patient (heart block), same code | FreeRTOS | Super-loop |
 |---|---|---|
-| Pace timing error, CPU 80 % busy | **8 µs** | 67 ms |
-| ... plus two ECG downloads | **9 µs, no pauses** | 113 ms, **2 pauses of 2.4 s** |
-| Worst delay before a heartbeat is handled | **9 µs** | 1.1 s |
-| A bug hangs the analysis code | **restarted in 1.1 s, pacing unaffected** | no pacing for 5.2 s, then a watchdog reset |
+| Pace timing error, CPU 80 % busy | **12 µs** | 67 ms |
+| ... plus two ECG downloads | **10 µs, no pauses** | 190 ms, **2 pauses of 2.4 s** |
+| Worst delay before a heartbeat is handled | **13 µs** | 1.2 s |
+| A bug hangs the analysis code | **restarted in 1.0 s, pacing unaffected** | no pacing for 5.2 s, then a watchdog reset |
+
+**10-minute soak test (FreeRTOS, DDD, heart block, 80 % load, a download every 30 s):** 801 paces, 100 % in step with the atria, 19/19 downloads finished, worst pace error 21 µs, no pauses, no wasted paces, no reboots, no dropped telemetry, lowest free stack 104 words.
 
 An honest note: because beats are timestamped in the interrupt and handled before any due pace, even the super-loop never paced into a T-wave here. Its failures are **late paces** and **missed paces during long jobs**.
 
@@ -53,6 +55,13 @@ An honest note: because beats are timestamped in the interrupt and handled befor
 
 ![DDD pacing in heart block: every atrial beat is sensed and the ventricle follows 180 ms later](media/ddd_block.png)
 
+### Seeing the scheduler
+The board records every context switch (time and task, through FreeRTOS's `traceTASK_SWITCHED_IN` hook) and sends them about 75 times a second. The monitor draws them as a timeline: which task the CPU was running, and a 3 ms zoom on the latest pace.
+
+![Task timeline: the analysis and download tasks share the CPU; at each pace the pace task cuts in for about 40 µs](media/timeline_rtos.png)
+
+In the zoom, the analysis task is running when the pacing deadline arrives. The pace task takes over at once, paces, and gives the CPU back about 40 µs later. In super-loop mode the timeline is a single bar: there are no tasks to switch between.
+
 ### Safety features
 - **Task watchdog:** every task checks in. A hung low-priority task is deleted and restarted; a hung critical task stops the watchdog kicks, so the chip resets in 4 s.
 - **Stack overflow check:** caught a real bug during development (a report buffer on a task's stack).
@@ -66,7 +75,8 @@ An honest note: because beats are timestamped in the interrupt and handled befor
 | `tools/vvi_check.py` | pacing, inhibition, refractory, magnet | 5/5 |
 | `tools/safety_check.py` | CPU report, stacks, task restart, watchdog reset | 5/5 |
 | `host/hil_run.py` | heart scenarios against the board | all safe under FreeRTOS |
-| `host/test_heart.py` | heart model (no board) | 5/5, also in CI |
+| `firmware/tests/` | pacing logic (the real `pacer.c`) against a fake timer: refractory periods, upper rate, timer wrap, late servicing | 15/15, also in CI |
+| `host/test_heart.py` | heart model (no board) | 6/6, also in CI |
 
 ## Running it
 ```bash
@@ -91,6 +101,8 @@ Only the Nucleo board is needed: USART2 over the ST-LINK USB at 921600 baud, LED
 | `firmware/pacemaker/Src/app.c` | tasks, super-loop mode, task watchdog, commands |
 | `firmware/pacemaker/Src/safety.c` | hardware watchdog, CPU report, fault reports |
 | `firmware/pacemaker/Src/link.c` | USART link, 1 µs timestamps |
+| `firmware/pacemaker/Src/trace.c` | context-switch trace for the timeline |
+| `firmware/tests/` | unit tests for `pacer.c` on the PC |
 | `host/heart.py` | simulated heart |
 | `host/viewer.py` | live monitor |
 

@@ -22,7 +22,7 @@ class Monitor(QtWidgets.QMainWindow):
         super().__init__()
         self.s = sess
         self.setWindowTitle("g474-pacemaker-rtos - live monitor")
-        self.resize(1280, 900)
+        self.resize(1360, 1080)
         pg.setConfigOptions(antialias=True, background="#0b0f14", foreground="#c8d0d8")
 
         central = QtWidgets.QWidget(); self.setCentralWidget(central)
@@ -37,7 +37,7 @@ class Monitor(QtWidgets.QMainWindow):
         left.addWidget(self.caption)
         plots = pg.GraphicsLayoutWidget()
         left.addWidget(plots)
-        self.p_ecg = plots.addPlot(row=0, col=0)
+        self.p_ecg = plots.addPlot(row=0, col=0, colspan=2)
         self.p_ecg.setYRange(-1.3, 2.3); self.p_ecg.setXRange(-WINDOW_S, 0)
         self.p_ecg.hideAxis("left"); self.p_ecg.showGrid(x=True, y=False, alpha=0.15)
         self.p_ecg.setLabel("bottom", "seconds")
@@ -50,7 +50,7 @@ class Monitor(QtWidgets.QMainWindow):
         self.p_ecg.addItem(self.danger); self.p_ecg.addItem(self.pause_pts)
 
         plots.nextRow()
-        self.p_mark = plots.addPlot(row=1, col=0)
+        self.p_mark = plots.addPlot(row=1, col=0, colspan=2)
         self.p_mark.setMaximumHeight(110); self.p_mark.setXLink(self.p_ecg)
         self.p_mark.setYRange(-0.5, 2.5); self.p_mark.hideAxis("bottom")
         self.p_mark.getAxis("left").setTicks([[(2, "heart"), (1, "sensed"), (0, "paced")]])
@@ -66,12 +66,33 @@ class Monitor(QtWidgets.QMainWindow):
         for it in (self.m_heart, self.m_vs, self.m_vr, self.m_vp, self.m_as, self.m_ap, self.m_atr):
             self.p_mark.addItem(it)
 
-        plots.nextRow()
-        self.p_cpu = plots.addPlot(row=2, col=0, title="CPU time per task (measured on the board, last second)")
+        self.cpu_tasks = ["pace", "monitor", "telem", "prog", "diag", "upload", "loop", "IDLE"]
+        ticks = [[(i, n) for i, n in enumerate(self.cpu_tasks)]]
+
+        # Task timeline: which task the CPU runs, from the board's context-switch trace.
+        self.p_tl = plots.addPlot(row=2, col=0, colspan=2, title="Which task is running (board context-switch trace, last 8 s)")
+        self.p_tl.setMinimumHeight(190); self.p_tl.setMaximumHeight(190)
+        self.p_tl.setXRange(-WINDOW_S, 0); self.p_tl.setMouseEnabled(False, False)
+        self.p_tl.getAxis("left").setTicks(ticks); self.p_tl.setYRange(-0.6, len(self.cpu_tasks) - 0.4)
+        self.tl_rows = [self.p_tl.plot(pen=pg.mkPen(self.task_color(n), width=9), connect="pairs") for n in self.cpu_tasks]
+
+        # Zoom: a few milliseconds around the latest pace.
+        self.p_zoom = plots.addPlot(row=3, col=0, title="Zoom: 3 ms around the latest pace")
+        self.p_zoom.setMinimumHeight(230); self.p_zoom.setMaximumHeight(230)
+        self.p_zoom.setXRange(-1.5, 1.5); self.p_zoom.setMouseEnabled(False, False)
+        self.p_zoom.setLabel("bottom", "ms from the pace")
+        self.p_zoom.getAxis("left").setTicks(ticks); self.p_zoom.setYRange(-0.6, len(self.cpu_tasks) - 0.4)
+        self.zoom_rows = [self.p_zoom.plot(pen=pg.mkPen(self.task_color(n), width=9), connect="pairs") for n in self.cpu_tasks]
+        self.zoom_line = pg.InfiniteLine(0, angle=90, pen=pg.mkPen(RED, width=1, style=QtCore.Qt.DashLine))
+        self.p_zoom.addItem(self.zoom_line)
+
+        self.p_cpu = plots.addPlot(row=3, col=1, title="CPU per task (last second)")
+        plots.ci.layout.setColumnStretchFactor(0, 3)
+        plots.ci.layout.setColumnStretchFactor(1, 2)
+        self.p_zoom.setMaximumWidth(520); self.p_cpu.setMaximumWidth(340)
         self.p_cpu.setMinimumHeight(230); self.p_cpu.setMaximumHeight(230); self.p_cpu.setXRange(0, 100); self.p_cpu.setMouseEnabled(False, False)
         self.p_cpu.setLabel("bottom", "% of CPU")
-        self.cpu_tasks = ["pace", "monitor", "telem", "prog", "diag", "upload", "loop", "IDLE"]
-        self.p_cpu.getAxis("left").setTicks([[(i, n) for i, n in enumerate(self.cpu_tasks)]])
+        self.p_cpu.getAxis("left").setTicks(ticks)
         self.p_cpu.setYRange(-0.6, len(self.cpu_tasks) - 0.4)
         self.cpu_bars = pg.BarGraphItem(x0=0, y=list(range(len(self.cpu_tasks))), height=0.6,
                                         width=[0] * len(self.cpu_tasks), brush=BLUE)
@@ -126,6 +147,57 @@ class Monitor(QtWidgets.QMainWindow):
 
         self.timer = QtCore.QTimer(self); self.timer.timeout.connect(self.refresh); self.timer.start(33)
 
+    @staticmethod
+    def task_color(name):
+        return RED if name == "pace" else GREY if name == "IDLE" else YELLOW if name == "loop" else BLUE
+
+    def draw_trace(self, snap):
+        tr, names = snap["trace"], snap["task_names"]
+        if len(tr) < 2 or not names or snap["board_now"] is None:
+            return
+        row_of = {tid: self.cpu_tasks.index(n) for tid, n in names.items() if n in self.cpu_tasks}
+        ref = max(snap["board_now"], tr[-1][0])
+        tr = tr + [(ref, -1)]             # the task running now runs until now
+        rows = [[] for _ in self.cpu_tasks]
+        for (t1, tid), (t2, _) in zip(tr, tr[1:]):
+            if t2 < ref - WINDOW_S * 1e6 or tid not in row_of:
+                continue
+            rows[row_of[tid]] += [(t1 - ref) / 1e6, (t2 - ref) / 1e6]
+        for item, xs in zip(self.tl_rows, rows):
+            item.setData(xs, [self.tl_rows.index(item)] * len(xs))
+
+        paces = [m[2] for m in snap["markers"] if m[1] in ("VP", "AP") and tr[0][0] < m[2] < ref - 1600]
+        if not paces:
+            return
+        tp = paces[-1]
+        zrows = [[] for _ in self.cpu_tasks]
+        cut_into, pace_us = None, None
+        for (t1, tid), (t2, _) in zip(tr, tr[1:]):
+            if t2 < tp - 1500 or t1 > tp + 1500 or tid not in row_of:
+                continue
+            a, b = max(t1, tp - 1500), min(t2, tp + 1500)
+            zrows[row_of[tid]] += [(a - tp) / 1000, (b - tp) / 1000]
+
+        # The pace task's own run that contains the pace, and who ran just before it.
+        for i in range(1, len(tr) - 1):
+            (t1, tid), (t2, _) = tr[i], tr[i + 1]
+            if names.get(tid) == "pace" and t1 <= tp <= t2:
+                pace_us = t2 - t1
+                prev = names.get(tr[i - 1][1])
+                cut_into = prev if prev not in (None, "IDLE") else None
+                break
+            if names.get(tid) == "loop" and t1 <= tp <= t2:
+                pace_us = -1             # paced from inside the super-loop
+                break
+        for i, (item, xs) in enumerate(zip(self.zoom_rows, zrows)):
+            item.setData(xs, [i] * len(xs))
+        if pace_us == -1:
+            self.p_zoom.setTitle("Latest pace: no tasks, the loop paced when it got to it")
+        elif cut_into and pace_us is not None:
+            self.p_zoom.setTitle(f"Latest pace: pace task cut into '{cut_into}' for {pace_us} µs")
+        elif pace_us is not None:
+            self.p_zoom.setTitle(f"Latest pace: pace task ran {pace_us} µs")
+
     def extra_controls(self, layout):
         """Scheduler switch, background CPU load and the long 'download' job."""
         self.sched = QtWidgets.QComboBox()
@@ -139,7 +211,7 @@ class Monitor(QtWidgets.QMainWindow):
         self.load.valueChanged.connect(lambda v: (self.load_lbl.setText(f"{v} %"), self.s.cmd(f"load {v}", wait=0)))
         row = QtWidgets.QHBoxLayout(); row.addWidget(self.load); row.addWidget(self.load_lbl)
         layout.addRow("Analysis load", row)
-        btn = QtWidgets.QPushButton("Download ECG episode (~2.6 s job)")
+        btn = QtWidgets.QPushButton("Download ECG episode (3 s job)")
         btn.clicked.connect(lambda: self.s.cmd("upload", wait=0))
         layout.addRow(btn)
         bug = QtWidgets.QPushButton("Inject bug: analysis task hangs")
@@ -189,9 +261,10 @@ class Monitor(QtWidgets.QMainWindow):
         st = snap["stats"]
         self.vals["perr"].setText(st.get("perr", "-")); self.vals["slat"].setText(st.get("slat", "-"))
 
+        self.draw_trace(snap)
         cpu = snap["cpu"]
         self.cpu_bars.setOpts(width=[cpu.get(n, 0) for n in self.cpu_tasks],
-                              brushes=[RED if n == "pace" else GREY if n == "IDLE" else BLUE for n in self.cpu_tasks])
+                              brushes=[self.task_color(n) for n in self.cpu_tasks])
 
         for t_i, line in snap["info"]:
             if t_i > self.last_info and line[0] in "WF" or (t_i > self.last_info and line.startswith(("I hello", "I upload", "I diag"))):
@@ -261,7 +334,7 @@ def main():
         frames = []
         steps = [
             (0.0,  None, "FreeRTOS. Patient: complete heart block. Board CPU 80 % busy with analysis."),
-            (4.0,  "upload", "FreeRTOS: doctor downloads an ECG episode (2.6 s job). Pacing stays on time."),
+            (4.0,  "upload", "FreeRTOS: doctor downloads an ECG episode (3 s job). Pacing stays on time."),
             (10.0, "sched loop", "Same code as a super-loop (no RTOS), same load..."),
             (12.5, "upload", "Super-loop: the download blocks everything. No pacing until it ends."),
             (21.0, None, None),

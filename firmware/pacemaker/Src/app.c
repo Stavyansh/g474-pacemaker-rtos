@@ -17,10 +17,11 @@
 #include "link.h"
 #include "pacer.h"
 #include "safety.h"
+#include "trace.h"
 #include <string.h>
 #include <stdlib.h>
 
-#define FW_VERSION "0.6.0"
+#define FW_VERSION "0.7.0"
 
 #define PRIO_PACE       (configMAX_PRIORITIES - 1)
 #define PRIO_MONITOR    (configMAX_PRIORITIES - 2)
@@ -29,7 +30,7 @@
 #define PRIO_DIAG       (tskIDLE_PRIORITY + 1)
 
 #define DIAG_PERIOD_MS   97u        /* not a divisor of the pacing interval */
-#define UPLOAD_MS        3000u      /* nominal; measured ~2.6 s on the board */
+#define UPLOAD_MS        3000u
 
 typedef enum { SCHED_RTOS = 0, SCHED_LOOP } sched_t;
 
@@ -53,7 +54,11 @@ static volatile float work_sink;
 
 /* A fixed amount of arithmetic, standing in for heart-rate-variability
  * analysis. Counted in iterations, not time, so both modes do equal work. */
-static void do_work(uint32_t iters)
+/* Always optimised, so the loop runs in registers. At -O0 (Debug) its variables
+   lived on the stack, and main()'s stack (top of RAM, used for calibration) is
+   ~12 % slower than task stacks (FreeRTOS heap): calibration said 3 s of work,
+   tasks finished it in 2.6 s. Measured on the board, 2026-12-16. */
+__attribute__((noinline, optimize("O2"))) static void do_work(uint32_t iters)
 {
   float a = 1.0f, b = 0.999f;
   for (uint32_t i = 0; i < iters; i++) { a = a * b + 0.0001f; b = b * 0.99999f + 0.00001f; }
@@ -66,8 +71,9 @@ static void calibrate_work(void)
   uint32_t best = 0xFFFFFFFFu;
   for (int pass = 0; pass < 3; pass++) {
     __disable_irq();
+    volatile uint32_t n = 500000u;           /* not a constant: same code path as the real jobs */
     uint32_t t0 = us_now();
-    do_work(500000);
+    do_work(n);
     uint32_t us = us_now() - t0;
     __enable_irq();
     if (us < best) best = us;
@@ -104,9 +110,10 @@ static void diag_step(void)
 /* Download a stored ECG episode: long, but not urgent. */
 static void upload_job(void)
 {
+  uint32_t t_up = us_now();
   link_printf("I upload start\n");
   for (uint32_t i = 0; i < 10; i++) work_ms(UPLOAD_MS / 10u);
-  link_printf("I upload done\n");
+  link_printf("I upload done %lu ms\n", (unsigned long)((us_now() - t_up) / 1000u));
 }
 
 #define mode_name pacer_mode_name
@@ -210,10 +217,11 @@ static void telemetry_task(void *arg)
 {
   (void)arg;
   TickType_t last = xTaskGetTickCount();
-  for (unsigned n = 0;; n++) {
-    vTaskDelayUntil(&last, pdMS_TO_TICKS(500));
-    telemetry_step();
-    if (n & 1u) cpu_report();              /* once a second */
+  for (unsigned n = 1;; n++) {
+    vTaskDelayUntil(&last, pdMS_TO_TICKS(100));
+    trace_drain();                         /* context switches, every 100 ms */
+    if (n % 5u == 0u) telemetry_step();    /* every 500 ms */
+    if (n % 10u == 0u) cpu_report();       /* once a second */
     checkin(WD_TELEM);
   }
 }
@@ -291,7 +299,12 @@ static void superloop_task(void *arg)
       iwdg_kick();                          /* the loop itself is the only sign of life */
       if (pacer_pending) pacer_service();
       uint32_t now = us_now();
-      if (now - t_tel >= 500000u)  { t_tel += 500000u; telemetry_step(); if (n_tel++ & 1u) cpu_report(); }
+      if (now - t_tel >= 100000u)  {
+        t_tel += 100000u; n_tel++;
+        trace_drain();
+        if (n_tel % 5u == 0u) telemetry_step();
+        if (n_tel % 10u == 0u) cpu_report();
+      }
       if (now - t_diag >= DIAG_PERIOD_MS * 1000u) { t_diag += DIAG_PERIOD_MS * 1000u; diag_step(); }
       if (upload_req) { upload_req = 0; upload_job(); }
       if (link_get_line(&l, 0)) handle_command(&l);

@@ -147,8 +147,24 @@ standard names. */
 /* Context-switch trace for the monitor's task timeline (trace.c). */
 #if !defined(__ASSEMBLER__)
 extern void trace_switch_in(unsigned long task_id);
+extern void trace_event(unsigned kind, unsigned long task_id, unsigned long arg);
 #endif
 #define traceTASK_SWITCHED_IN()                  trace_switch_in(pxCurrentTCB->uxTCBNumber)
+/* Task states and RTOS objects for the monitor's state timeline and priority view.
+   Kinds/reasons match trace.h: 'R' ready, 'B' blocked (d delay, n notify, q queue, s suspend),
+   'G' notified, 'Q'/'F' queue level / queue full. queue.c cannot see the running task's
+   number, so it sends 0 and the monitor fills in whichever task was running. */
+#define traceMOVED_TASK_TO_READY_STATE(pxTCB)    trace_event('R', (pxTCB)->uxTCBNumber, 0)
+#define traceTASK_DELAY()                        trace_event('B', pxCurrentTCB->uxTCBNumber, 'd')
+#define traceTASK_DELAY_UNTIL(xTimeToWake)       trace_event('B', pxCurrentTCB->uxTCBNumber, 'd')
+#define traceTASK_NOTIFY_TAKE_BLOCK()            trace_event('B', pxCurrentTCB->uxTCBNumber, 'n')
+#define traceBLOCKING_ON_QUEUE_RECEIVE(pxQueue)  trace_event('B', 0, 'q')
+#define traceTASK_SUSPEND(pxTCB)                 trace_event('B', (pxTCB)->uxTCBNumber, 's')
+#define traceTASK_NOTIFY()                       trace_event('G', pxTCB->uxTCBNumber, 0)
+#define traceTASK_NOTIFY_GIVE_FROM_ISR()         trace_event('G', pxTCB->uxTCBNumber, 0)
+#define traceQUEUE_SEND_FROM_ISR(pxQueue)        trace_event('Q', (pxQueue)->uxMessagesWaiting + 1u, (pxQueue)->uxQueueNumber)
+#define traceQUEUE_SEND_FROM_ISR_FAILED(pxQueue) trace_event('F', (pxQueue)->uxMessagesWaiting, (pxQueue)->uxQueueNumber)
+#define traceQUEUE_RECEIVE(pxQueue)              trace_event('Q', (pxQueue)->uxMessagesWaiting - 1u, (pxQueue)->uxQueueNumber)
 /* Section where parameter definitions can be added (for instance, to override default ones in FreeRTOS.h) */
 /* USER CODE END Defines */
 

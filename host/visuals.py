@@ -6,6 +6,7 @@ ResponseTimes  how long each step of a beat's and a pulse's trip took (log scale
 make_clip /    the same experiment recorded under FreeRTOS and as a super-loop,
 ReplayWindow   played back side by side
 """
+import bisect
 import math
 import time
 
@@ -446,3 +447,217 @@ class ReplayWindow(QtWidgets.QDialog):
             gap = cur - vb.t if vb else 0.0
             d["big"].setText(f"{gap:.1f} s")
             d["big"].setStyleSheet(f"color: {ECG if gap < 1.5 else WARN if gap < 2.0 else ALARM}")
+
+
+# ------------------------------------------------------------------ RTOS task states and priorities
+
+WHY = {100: "delay", 110: "notify", 113: "queue", 115: "suspend"}
+NAMES = {"pace": "Pacing", "monitor": "Watchdog check", "telem": "Telemetry", "prog": "Commands",
+         "diag": "Analysis", "upload": "ECG download", "IDLE": "Idle", "loop": "Super-loop"}
+IRQS = {44: ("Timer interrupt", "a pulse is due"), 54: ("Serial interrupt", "a beat or a command arrived"),
+        56: ("Button interrupt", "magnet test")}
+
+
+def waiting_for(name, why):
+    """What a blocked task is waiting for, in plain words."""
+    if why == "suspend":
+        return "paused"
+    if why == "delay":
+        return "sleeping until its next turn"
+    if why == "queue":
+        return "waiting for a command"
+    if why == "notify":
+        return {"pace": "waiting for a beat or the timer", "upload": "waiting for a download request"}.get(
+            name, "waiting for a wake-up")
+    return "waiting"
+
+
+def task_states(snap, since_us, until_us, loop=False):
+    """Replay the board's scheduler events into per-task state segments.
+
+    Returns (segments [(t1, t2, task_id, state, why)], current {task_id: (state, why)}).
+    state: 'run' (has the CPU), 'ready' (wants it, a higher priority task has it), 'wait' (blocked).
+    A task that blocks while running stays 'run' until the switch, then becomes 'wait'; one that
+    is switched out without blocking was preempted, so it is 'ready'."""
+    ev = snap["rtos"]
+    i0 = max(bisect.bisect_left(ev, since_us - 3e6, key=lambda e: e[0]), 0)
+    # Seed tasks that have been asleep a long time from the board's 1 Hz state list. FreeRTOS 10.3
+    # reports a task waiting forever for a notification as suspended; only the super-loop really
+    # suspends tasks.
+    seed = {"X": ("run", None), "R": ("ready", None), "B": ("wait", None),
+            "S": ("wait", "suspend" if loop else "notify")}
+    state = {tid: (*seed[ch], since_us - 3e6) for tid, (_, ch) in snap["task_state"].items() if ch in seed}
+    pending, segs = {}, []
+    running = next((tid for tid, (_, ch) in snap["task_state"].items() if ch == "X"), None)
+
+    def put(tid, st, why, t):
+        old = state.get(tid)
+        if old and old[:2] == (st, why):
+            return
+        if old and t > old[2]:
+            segs.append((old[2], t, tid, old[0], old[1]))
+        state[tid] = (st, why, t)
+
+    for tb, k, tid, arg in ev[i0:]:
+        if tb > until_us:
+            break
+        if k == "S" and tid < 240:
+            if running is not None and running != tid:
+                if running in pending:
+                    put(running, "wait", pending.pop(running), tb)
+                else:
+                    put(running, "ready", None, tb)
+            put(tid, "run", None, tb); running = tid
+            pending.pop(tid, None)
+        elif k == "B":
+            if tid == running:
+                pending[tid] = WHY.get(arg)
+            else:
+                put(tid, "wait", WHY.get(arg), tb)
+        elif k == "R" and tid != running:
+            put(tid, "ready", None, tb)
+    for tid, (st, why, t) in state.items():
+        if until_us > t:
+            segs.append((t, until_us, tid, st, why))
+    return [s for s in segs if s[1] >= since_us], {tid: v[:2] for tid, v in state.items()}
+
+
+class PriorityView(QtWidgets.QWidget):
+    """Tasks stacked by priority with their live state, the interrupts that wake them,
+    and the command queue between the serial interrupt and the command task."""
+    W, H = 760, 430
+
+    def __init__(self):
+        super().__init__()
+        self.tasks, self.queue, self.qfull_t, self.gives = [], 0, -9.0, []
+        self.flash = {}                     # (src, target) -> laptop time it last fired
+        self.seen = 0.0
+        self.setMinimumHeight(260)
+
+    def set_data(self, tasks, gives, queue, qfull_new, host_now):
+        """tasks: [(id, name, prio, state, why)]; gives: [(board_us, target_id, src)] newest last,
+        src = interrupt number, or 'task:<id>' for a task-to-task notification."""
+        for tb, tgt, src in gives:
+            if tb > self.seen:
+                self.flash[(src, tgt)] = host_now
+        if gives:
+            self.seen = max(self.seen, gives[-1][0])
+        self.rate = {}
+        if gives:
+            t_end = gives[-1][0]
+            for tb, tgt, src in gives:
+                if tb > t_end - 5e6:
+                    self.rate[(src, tgt)] = self.rate.get((src, tgt), 0) + 0.2
+        if qfull_new:
+            self.qfull_t = host_now
+        self.tasks, self.queue, self.now = tasks, queue, host_now
+        self.update()
+
+    def paintEvent(self, _):
+        p = QtGui.QPainter(self); p.setRenderHint(QtGui.QPainter.Antialiasing)
+        s = min(self.width() / self.W, self.height() / self.H)
+        p.translate((self.width() - self.W * s) / 2, (self.height() - self.H * s) / 2); p.scale(s, s)
+        P, R = QtCore.QPointF, QtCore.QRectF
+        if not self.tasks:
+            p.setPen(qcol(MUTED)); p.setFont(font(13))
+            p.drawText(R(0, 0, self.W, self.H), QtCore.Qt.AlignCenter, "Waiting for the board's task list")
+            return
+        prios = sorted({t[2] for t in self.tasks}, reverse=True)
+        top, rh = 26, (self.H - 30) / len(prios)
+        lx, bx, bw = 250, 260, 180
+        p.setFont(font(12)); p.setPen(qcol(MUTED))
+        parked = any(t[1] == "pace" and t[4] == "suspend" for t in self.tasks)
+        if parked:
+            p.setPen(qcol(WARN))
+        p.drawText(R(bx, 0, self.W - bx, 18), QtCore.Qt.AlignLeft,
+                   "Super-loop: one task does everything. Interrupts only set flags for it to check." if parked else
+                   "Tasks by priority: higher rows always win the CPU")
+        p.setPen(qcol(MUTED))
+        p.drawText(R(0, 0, 200, 18), QtCore.Qt.AlignLeft, "Interrupts (hardware events)")
+        lx = bx
+        boxes = {}
+        for i, pr in enumerate(prios):
+            y = top + i * rh
+            p.setPen(QtGui.QPen(qcol(TXT, 14), 1)); p.drawLine(P(lx, y + rh), P(self.W, y + rh))
+            p.setPen(qcol(TXT2)); p.setFont(font(12))
+            p.drawText(R(self.W - 86, y, 86, rh), QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter,
+                       f"priority {pr}" + ("\nhighest" if i == 0 else "\nlowest" if i == len(prios) - 1 else ""))
+            row = [t for t in self.tasks if t[2] == pr]
+            for j, (tid, name, _, st, why) in enumerate(row):
+                r = R(bx + j * (bw + 12), y + 4, bw, rh - 8)
+                boxes[tid] = r
+                col, text = {"run": (ECG, "running"), "ready": (WARN, "ready: wants the CPU")}.get(
+                    st, (MUTED, waiting_for(name, why)))
+                p.setPen(QtGui.QPen(qcol(col, 255 if st != "wait" else 90), 1.4 if st != "wait" else 1))
+                p.setBrush(mix(RAISED, col, 0.25 if st == "run" else 0.12 if st == "ready" else 0.0))
+                p.drawRoundedRect(r, 8, 8)
+                p.setPen(qcol(TXT if st != "wait" or why != "suspend" else MUTED))
+                p.setFont(font(13, weight=QtGui.QFont.Medium))
+                p.drawText(r.adjusted(10, 4, -6, 0), QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop, NAMES.get(name, name))
+                p.setPen(qcol(col if st != "wait" else TXT2)); p.setFont(font(11))
+                p.drawText(r.adjusted(10, 0, -6, -4), QtCore.Qt.AlignLeft | QtCore.Qt.AlignBottom, text)
+
+        # interrupts on the left, wired to the task they wake
+        by_name = {t[1]: t[0] for t in self.tasks}
+        irq_y = {44: 40, 54: 150, 56: 330}
+        irq_box = {}
+        for irq, y in irq_y.items():
+            r = R(0, y, 176, 50); irq_box[irq] = r
+            p.setPen(QtGui.QPen(qcol(PACE, 150), 1.2)); p.setBrush(qcol(RAISED)); p.drawRoundedRect(r, 8, 8)
+            title, sub = IRQS[irq]
+            p.setPen(qcol(TXT)); p.setFont(font(13, weight=QtGui.QFont.Medium))
+            p.drawText(r.adjusted(10, 4, -6, 0), QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop, title)
+            p.setPen(qcol(TXT2)); p.setFont(font(11))
+            p.drawText(r.adjusted(10, 0, -6, -4), QtCore.Qt.AlignLeft | QtCore.Qt.AlignBottom, sub)
+
+        def wire(a, b, key, label=None, flag=False):
+            hot = self.now - self.flash.get(key, -9) < 0.5
+            pen = QtGui.QPen(qcol(PACE, 255 if hot else 70), 2.6 if hot else 1.3,
+                             QtCore.Qt.DashLine if flag else QtCore.Qt.SolidLine)
+            p.setPen(pen); p.setBrush(QtCore.Qt.NoBrush)
+            path = QtGui.QPainterPath(a)
+            path.cubicTo(P(a.x() + 70, a.y()), P(b.x() - 70, b.y()), b)
+            p.drawPath(path)
+            p.setPen(QtCore.Qt.NoPen); p.setBrush(qcol(PACE, 255 if hot else 70))
+            p.drawPolygon(QtGui.QPolygonF([b, P(b.x() - 8, b.y() - 4), P(b.x() - 8, b.y() + 4)]))
+            rate = self.rate.get(key)
+            if label:
+                p.setPen(qcol(PACE if hot else TXT2)); p.setFont(font(11))
+                p.drawText(R(a.x() + 6, a.y() - 17, 160, 16), QtCore.Qt.AlignLeft, label)
+            elif rate and isinstance(key[0], int):           # rate inside the interrupt box
+                p.setPen(qcol(PACE if hot else TXT2)); p.setFont(font(11))
+                p.drawText(irq_box[key[0]].adjusted(0, 5, -8, 0), QtCore.Qt.AlignRight | QtCore.Qt.AlignTop,
+                           f"{'flag' if flag else 'wakes'} {rate:.1f}/s")
+
+        pace = boxes.get(by_name.get("pace"))
+        if pace is not None:
+            parked = next((t[4] == "suspend" for t in self.tasks if t[1] == "pace"), False)
+            for irq in (44, 54, 56):
+                b = irq_box[irq]
+                wire(P(b.right(), b.center().y()), P(pace.left(), pace.center().y()), (irq, by_name["pace"]),
+                     flag=parked)
+        prog = boxes.get(by_name.get("prog"))
+        if prog is not None:
+            # serial interrupt -> command queue -> command task
+            b = irq_box[54]
+            qx, qy = 14, b.bottom() + 16
+            p.setPen(QtGui.QPen(qcol(APACE, 120), 1.3)); p.drawLine(P(qx + 37, b.bottom()), P(qx + 37, qy))
+            full = self.now - self.qfull_t < 1.0
+            for k in range(4):
+                r = R(qx + 2 + k * 18, qy, 15, 20)
+                p.setPen(QtGui.QPen(qcol(ALARM if full else APACE, 200), 1))
+                p.setBrush(qcol(APACE, 220) if k < self.queue else QtCore.Qt.NoBrush)
+                p.drawRect(r)
+            p.setPen(qcol(ALARM if full else TXT2)); p.setFont(font(11))
+            p.drawText(R(qx + 80, qy - 6, 110, 32), QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter,
+                       "queue full!" if full else f"command queue\n{self.queue} of 4 waiting")
+            self.arrow(p, P(qx + 37, qy + 22), P(prog.left() - 2, prog.center().y()), APACE, alpha=120)
+        # task-to-task wake-ups appear while they happen
+        for (src, tgt), t in self.flash.items():
+            if isinstance(src, str) and self.now - t < 0.8 and tgt in boxes:
+                a = boxes.get(int(src[5:]))
+                if a is not None:
+                    wire(P(a.right(), a.center().y()), P(boxes[tgt].right(), boxes[tgt].center().y()), (src, tgt),
+                         "wake-up")
+
+    arrow = staticmethod(HeartView.arrow)

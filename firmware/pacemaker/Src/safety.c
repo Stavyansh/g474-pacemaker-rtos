@@ -99,6 +99,18 @@ void cpu_report(void)
                      (unsigned)ts[i].xTaskNumber, ts[i].pcTaskName);
   sline[nlen++] = '\n';
   link_write(sline, (size_t)nlen);
+
+  /* Task numbers -> priority and state (X running, R ready, B blocked, S suspended, D deleted),
+     for the monitor's priority view. The trace has every change; this seeds tasks that have
+     been asleep since before the monitor started listening. */
+  static const char st_ch[] = { 'X', 'R', 'B', 'S', 'D', '?' };
+  nlen = snprintf(sline, sizeof sline, "P");
+  for (UBaseType_t i = 0; i < n && nlen < (int)sizeof sline - 12; i++)
+    nlen += snprintf(sline + nlen, sizeof sline - (size_t)nlen, " %u=%u%c",
+                     (unsigned)ts[i].xTaskNumber, (unsigned)ts[i].uxCurrentPriority,
+                     st_ch[ts[i].eCurrentState <= eDeleted ? ts[i].eCurrentState : 5]);
+  sline[nlen++] = '\n';
+  link_write(sline, (size_t)nlen);
 }
 
 /* ---------------------------------------------------------- fault reports */

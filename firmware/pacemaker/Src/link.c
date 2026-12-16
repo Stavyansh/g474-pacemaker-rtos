@@ -36,6 +36,7 @@ void link_init(void)
 {
   line_q = xQueueCreate(4, sizeof(link_line_t));
   configASSERT(line_q);
+  vQueueSetQueueNumber(line_q, 1);                 /* the monitor's trace knows it as queue 1 */
 
   /* PA2 = USART2_TX, PA3 = USART2_RX, alternate function 7 */
   __HAL_RCC_GPIOA_CLK_ENABLE();

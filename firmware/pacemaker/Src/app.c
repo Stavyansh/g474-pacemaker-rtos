@@ -21,7 +21,7 @@
 #include <string.h>
 #include <stdlib.h>
 
-#define FW_VERSION "0.8.0"
+#define FW_VERSION "0.9.0"
 
 #define PRIO_PACE       (configMAX_PRIORITIES - 1)
 #define PRIO_MONITOR    (configMAX_PRIORITIES - 2)

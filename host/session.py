@@ -38,7 +38,11 @@ class Session:
         self.bad_lines = 0
         self.stack_min = {}        # task -> lowest free stack words seen (S lines)
         self.cpu = {}              # CPU % per task (latest C line)
-        self.trace = deque(maxlen=30000)   # (board_us unwrapped, task id) per context switch
+        self.trace = deque(maxlen=30000)
+        self.rtos = deque(maxlen=40000)    # (board_us, kind, id, arg): S switch-in, R ready, B blocked,
+                                           # G notified, Q queue level, F queue full (see trace.c)
+        self.task_state = {}               # id -> (priority, state letter) from the board's "P" line
+        self._running = None   # (board_us unwrapped, task id) per context switch
         self.task_names = {}       # task id -> name (N line)
         self._wrap = 0; self._last_raw = None
         self.board_sync = None     # (board_us unwrapped, host time) of the latest timestamped line
@@ -107,17 +111,36 @@ class Session:
                 self.stats = d
         elif p[0] == "K" and len(p) > 2:
             tb = self._unwrap(int(p[1]))
-            entries = []
+            entries, events = [], []
             for tok in p[2:]:
                 if tok[0] == "d":
                     continue
-                tid, _, dt = tok.partition(":")
+                head, _, dt = tok.partition(":")
                 tb += int(dt)
-                entries.append((tb, int(tid)))
+                if head[0].isdigit():
+                    entries.append((tb, int(head)))
+                    events.append((tb, "S", int(head), 0))
+                    if int(head) < 240:
+                        self._running = int(head)
+                else:
+                    tid, _, arg = head[1:].partition(".")
+                    tid, arg = int(tid), int(arg or 0)
+                    if head[0] == "B" and tid == 0:        # queue.c can't name the task: it's the running one
+                        tid = self._running or 0
+                    events.append((tb, head[0], tid, arg))
             with self.lock:
                 self.trace.extend(entries)
+                self.rtos.extend(events)
                 if entries:
                     self.board_sync = (tb, t)
+        elif p[0] == "P":
+            st = {}
+            for kv in p[1:]:
+                k, _, v = kv.partition("=")
+                if k.isdigit() and v[:-1].isdigit():
+                    st[int(k)] = (int(v[:-1]), v[-1])
+            with self.lock:
+                self.task_state = st
         elif p[0] == "N":
             names = {}
             for kv in p[1:]:
@@ -145,7 +168,7 @@ class Session:
                 self.info.append((t, line))
                 if line.startswith("I hello"):
                     # The board rebooted: its clock restarts at 0, so old board times no longer line up.
-                    self.trace.clear(); self._wrap = 0; self._last_raw = None
+                    self.trace.clear(); self.rtos.clear(); self._wrap = 0; self._last_raw = None
                     self.board_sync = None; self.boot_t = t
 
     def cmd(self, c, wait=1.0):
@@ -194,6 +217,7 @@ class Session:
             return dict(now=self.now(), beats=list(self.heart.beats[-200:]),
                         markers=list(self.markers[-200:]), stats=dict(self.stats), cpu=dict(self.cpu),
                         trace=list(self.trace), task_names=dict(self.task_names),
+                        rtos=list(self.rtos), task_state=dict(self.task_state),
                         board_now=(self.board_sync[0] + (self.now() - self.board_sync[1]) * 1e6) if self.board_sync else None,
                         outcomes=dict(intrinsic=o.intrinsic, paced=o.paced, no_capture=o.no_capture,
                                       r_on_t=o.r_on_t, pauses=o.pauses, av_synced=o.av_synced, atrial_paced=o.atrial_paced,

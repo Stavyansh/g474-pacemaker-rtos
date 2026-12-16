@@ -73,6 +73,20 @@ In super-loop mode it becomes a ring of steps. The board marks which step the lo
 
 ![Monitor in super-loop mode: stuck in the ECG download, pulse overdue, heart paused for 2.4 s, verdict red](media/monitor_loop.png)
 
+### Inside FreeRTOS: task states, priorities, interrupts and the queue
+Besides context switches, the board traces FreeRTOS's own hooks (`traceMOVED_TASK_TO_READY_STATE`, `traceTASK_DELAY_UNTIL`, `traceTASK_NOTIFY_TAKE_BLOCK`, `traceBLOCKING_ON_QUEUE_RECEIVE`, `traceTASK_NOTIFY_GIVE_FROM_ISR`, `traceQUEUE_SEND_FROM_ISR`, ...): when a task becomes ready, what it blocks on, which interrupt woke it, and how full the command queue is. The monitor replays these into each task's state.
+
+![Task states: solid = running, amber = ready, thin = waiting. In the close-up, Analysis and ECG download turn amber while the pacing task holds the CPU for 43 µs](media/rtos_states.png)
+
+Amber means **ready**: the task wants the CPU but a higher-priority task has it. In the close-up, the two priority-1 tasks (analysis and download) time-slice with each other and both turn amber the moment the pacing task (priority 6) is woken. The **Priorities & queues** view shows the same live data as a diagram:
+
+![Priority view: FreeRTOS (top) wakes the pacing task straight from the timer and serial interrupts; super-loop (bottom) runs one task while the others are paused, and interrupts only set flags](media/rtos_priorities.png)
+
+- **Top, FreeRTOS:** tasks stacked by priority, each with its state and what it is waiting for ("waiting for a beat or the timer", "sleeping until its next turn", "waiting for a command"). The timer and serial interrupts wake the pacing task by direct-to-task notification, and the arrow lights up each time. Serial command lines go through a 4-slot queue to the command task.
+- **Bottom, super-loop:** one task at the top priority does everything. The other tasks are paused, and the command task is starved, left ready but never run. Interrupts still fire, but they only set flags that the loop reads when it gets round to them.
+
+The board also reports each task's priority and state once a second, so tasks that have been asleep a long time start out with the right state. The extra trace hooks cost about 2–3 µs at the worst pace: on fw 0.9.0, the VVI and safety checks are 5/5 with pace error 12–14 µs, and a 30 s run at 80 % load with downloads has 0 serial drops.
+
 ### Side by side: FreeRTOS vs super-loop
 The monitor can run the same test twice on the board, once under FreeRTOS and once as a super-loop, and replay both recordings in sync (`viewer.py --compare out.gif --test upload|freeze|sensing`). The pacing code, patient and load are identical; only the software structure differs. All three were recorded on the NUCLEO-G474RE with the simulated heart.
 

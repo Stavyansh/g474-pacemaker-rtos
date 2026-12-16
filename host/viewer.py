@@ -22,7 +22,8 @@ LATE_LIMIT_US = 1000          # a pulse more than 1 ms late counts as late
 NOTICE_LIMIT_US = 1000        # a heartbeat noticed more than 1 ms late counts as slow
 
 from theme import *  # noqa: F401,F403  (palette, fonts, ROWS, fmt_us, ...)
-from visuals import (HeartView, ResponseTimes, ReplayWindow, TESTS, make_clip, lane_pieces, danger_spans, pairs)
+from visuals import (HeartView, ResponseTimes, ReplayWindow, TESTS, make_clip, lane_pieces, danger_spans, pairs,
+                     PriorityView, task_states)
 
 PATIENT = {
     "normal": "Healthy heart beating 75 times a minute.",
@@ -431,9 +432,11 @@ class Monitor(QtWidgets.QMainWindow):
         vseg = QtWidgets.QHBoxLayout(); vseg.setSpacing(0); bhead.addLayout(vseg)
         self.view_btns = []
         for i, (text, tip) in enumerate([("What the CPU did", "Which job ran when, from the board's own trace"),
+                                         ("Priorities && queues", "Each task's priority and state, the interrupts "
+                                                                 "that wake them, and the command queue"),
                                          ("Response times", "How fast the board reacts to beats and deadlines")]):
             b = QtWidgets.QPushButton(text); b.setCheckable(True); b.setToolTip(tip)
-            b.setObjectName("segL" if i == 0 else "segR"); b.setFocusPolicy(QtCore.Qt.NoFocus)
+            b.setObjectName("segL" if i == 0 else "segR" if i == 2 else "segM"); b.setFocusPolicy(QtCore.Qt.NoFocus)
             b.clicked.connect(lambda _, i=i: self.set_view(i))
             vseg.addWidget(b); self.view_btns.append(b)
         self.view_btns[0].setChecked(True)
@@ -448,6 +451,8 @@ class Monitor(QtWidgets.QMainWindow):
         self.p_tl.setXRange(-WINDOW_S, 0); self.p_tl.setMouseEnabled(False, False)
         self.p_tl.getAxis("left").setTicks(ticks); self.p_tl.setYRange(-0.6, len(ROWS) - 0.4)
         self.p_tl.setLabel("bottom", "seconds ago", color=MUTED); self.style_axes(self.p_tl)
+        self.tl_wait = [self.p_tl.plot(pen=pg.mkPen(qc(TXT2, 0.35), width=2), connect="pairs") for r in ROWS]
+        self.tl_ready = [self.p_tl.plot(pen=pg.mkPen(qc(WARN, 0.75), width=8), connect="pairs") for r in ROWS]
         self.tl_rows = [self.p_tl.plot(pen=pg.mkPen(row_color(r), width=8), connect="pairs") for r in ROWS]
         charts.addWidget(self.tl_title); charts.addWidget(self.p_tl, 1)
         self.zoom_title = label("Close-up of the last pulse", 13, TXT2, wrap=True)
@@ -455,9 +460,17 @@ class Monitor(QtWidgets.QMainWindow):
         self.p_zoom.setXRange(-1.5, 1.5); self.p_zoom.setMouseEnabled(False, False)
         self.p_zoom.getAxis("left").setTicks(ticks); self.p_zoom.setYRange(-0.6, len(ROWS) - 0.4)
         self.p_zoom.setLabel("bottom", "milliseconds around the last pulse", color=MUTED); self.style_axes(self.p_zoom)
+        self.zoom_wait = [self.p_zoom.plot(pen=pg.mkPen(qc(TXT2, 0.35), width=2), connect="pairs") for r in ROWS]
+        self.zoom_ready = [self.p_zoom.plot(pen=pg.mkPen(qc(WARN, 0.75), width=8), connect="pairs") for r in ROWS]
         self.zoom_rows = [self.p_zoom.plot(pen=pg.mkPen(row_color(r), width=8), connect="pairs") for r in ROWS]
         self.p_zoom.addItem(pg.InfiniteLine(0, angle=90, pen=pg.mkPen(PACE, width=1, style=QtCore.Qt.DashLine)))
         charts.addWidget(self.zoom_title); charts.addWidget(self.p_zoom, 1)
+        pw_ = QtWidgets.QWidget(); play = QtWidgets.QVBoxLayout(pw_); play.setContentsMargins(0, 0, 0, 0)
+        play.addWidget(label("Live from the board's scheduler trace. Arrows light up when an interrupt wakes a task.",
+                             13, TXT2, wrap=True))
+        self.prio = PriorityView(); play.addWidget(self.prio, 1)
+        self.views.addWidget(pw_)
+        self.qfull_seen = 0
         rw_ = QtWidgets.QWidget(); rlay = QtWidgets.QVBoxLayout(rw_); rlay.setContentsMargins(0, 0, 0, 0)
         rlay.setSpacing(6); self.views.addWidget(rw_)
         rlay.addWidget(label("How long each step took, for the last natural beat and the last pulse", 13, TXT2))
@@ -755,7 +768,7 @@ class Monitor(QtWidgets.QMainWindow):
             self.board_sub.setText("Each job is a task with a priority. Pacing has the highest, so it interrupts whatever "
                                    "is running the moment a beat arrives or a pulse is due.")
         self.update_board(snap, ref, segs, mode, lrl, magnet, loop)
-        if self.views.currentIndex() == 1:
+        if self.views.currentIndex() == 2:
             self.update_response(snap, now, mode)
 
         # checks + verdict
@@ -940,8 +953,12 @@ class Monitor(QtWidgets.QMainWindow):
                 rows[r] += [(t1 - ref) / 1e6, (t2 - ref) / 1e6]
         for i, r in enumerate(ROWS):
             self.tl_rows[i].setData(rows[r], [len(ROWS) - 1 - i] * len(rows[r]))
-        self.tl_title.setText("What the CPU did, second by second (" +
-                              ("each bar is a loop step)" if loop else "each bar is a task)"))
+        self.tl_title.setText("What the CPU did, second by second: each bar is a loop step" if loop else
+                              "Each task's state: solid = running, amber = ready (wants the CPU, a higher "
+                              "priority task has it), thin line = waiting for an event or its next turn")
+        st_segs = [] if loop else self.state_rows(snap, ref - WINDOW_S * 1e6, ref)
+        self.fill_states(self.tl_ready, self.tl_wait, st_segs, ref, 1e6)
+        self.update_priorities(snap, ref, loop)
 
         pulses = [m for m in snap["markers"] if m[0] > snap["boot_t"] and m[1] in ("VP", "AP")
                   and segs[0][0] < m[2] < ref - 1600]
@@ -955,6 +972,9 @@ class Monitor(QtWidgets.QMainWindow):
                 z[r] += [(max(t1, tp - 1500) - tp) / 1000, (min(t2, tp + 1500) - tp) / 1000]
         for i, r in enumerate(ROWS):
             self.zoom_rows[i].setData(z[r], [len(ROWS) - 1 - i] * len(z[r]))
+        zs = [(max(a, tp - 1500), min(b, tp + 1500), r, st) for a, b, r, st in st_segs
+              if b >= tp - 1500 and a <= tp + 1500]
+        self.fill_states(self.zoom_ready, self.zoom_wait, zs, tp, 1000)
         if loop:
             self.zoom_title.setText(f"Close-up of the last pulse: the loop reached the pulse step {fmt_us(err)} late"
                                     if err > LATE_LIMIT_US else
@@ -968,6 +988,51 @@ class Monitor(QtWidgets.QMainWindow):
                 self.zoom_title.setText(f"Close-up of the last pulse: the pacing task {what}, sent the pulse "
                                         f"{fmt_us(err)} late, then handed the CPU back")
                 break
+
+    def state_rows(self, snap, t0, t1):
+        """Ready/waiting segments per timeline row: [(t1, t2, row, state)]."""
+        names = snap["task_names"]
+        segs, _ = task_states(snap, t0, t1)
+        out = []
+        for a, b, tid, st, why in segs:
+            r = TASK_ROW.get(names.get(tid))
+            if r and st != "run" and names.get(tid) not in ("IDLE", "loop") and why != "suspend":
+                out.append((a, b, r, st))
+        return out
+
+    def fill_states(self, ready_items, wait_items, segs, ref, scale):
+        for i, r in enumerate(ROWS):
+            y = len(ROWS) - 1 - i
+            for items, st in ((ready_items, "ready"), (wait_items, "wait")):
+                xs = [x for a, b, rr, s in segs if rr == r and s == st for x in ((a - ref) / scale, (b - ref) / scale)]
+                items[i].setData(xs, [y] * len(xs))
+
+    def update_priorities(self, snap, ref, loop):
+        if self.views.currentIndex() != 1 or ref is None:
+            return
+        names, ts = snap["task_names"], snap["task_state"]
+        _, cur = task_states(snap, ref - 2e6, ref, loop)
+        order = ["pace", "loop"]
+        tasks = []
+        for tid in sorted((t for t in ts if t in names), key=lambda t: (names[t] not in order,
+                                                                       order.index(names[t]) if names[t] in order else 0)):
+            st = cur.get(tid, ("wait", None))
+            if names[tid] == "loop" and not loop:
+                st = ("wait", "suspend")             # parked while FreeRTOS schedules the tasks
+            tasks.append((tid, names[tid], ts[tid][0], *st))
+        ev = snap["rtos"]
+        i0 = bisect.bisect_left(ev, ref - 6e6, key=lambda e: e[0])
+        gives, running, queue, qfull_new = [], None, self.prio.queue, False
+        for tb, k, tid, arg in ev[i0:]:
+            if k == "S" and tid < 240:
+                running = tid
+            elif k == "G":
+                gives.append((tb, tid, arg if arg else f"task:{running}"))
+            elif k in "QF" and arg == 1:
+                queue = tid
+                if k == "F" and tb > self.qfull_seen:
+                    self.qfull_seen = tb; qfull_new = True
+        self.prio.set_data(tasks, gives, queue, qfull_new, self.s.now())
 
     def update_checks(self, snap, o, st, mode, since, loop, segs, ref):
         c = self.checks
@@ -1098,6 +1163,7 @@ QPushButton:pressed {{ background: #1e1e20; }}
 QPushButton:focus {{ border-color: {ECG}; }}
 QPushButton#segL {{ border-top-right-radius: 0; border-bottom-right-radius: 0; }}
 QPushButton#segR {{ border-top-left-radius: 0; border-bottom-left-radius: 0; border-left: none; }}
+QPushButton#segM {{ border-radius: 0; border-left: none; }}
 QPushButton:checked {{ background: {TXT}; color: {BG}; border-color: {TXT}; }}
 QCheckBox {{ color: {TXT2}; spacing: 8px; min-height: 28px; }}
 QCheckBox::indicator {{ width: 16px; height: 16px; border: 1px solid rgba(237,237,237,0.28);
@@ -1129,7 +1195,7 @@ def main():
     ap.add_argument("--scenario", default="block", choices=SCENARIOS)
     ap.add_argument("--screenshot", help="save a PNG after N seconds and quit: file.png:N")
     ap.add_argument("--story", help="record the RTOS-vs-super-loop story as a GIF: out.gif")
-    ap.add_argument("--view", type=int, default=0, help="board panel: 0 CPU timeline, 1 response times")
+    ap.add_argument("--view", type=int, default=0, help="board panel: 0 CPU timeline, 1 priorities, 2 response times")
     ap.add_argument("--compare", help="run the side-by-side comparison, save the replay: out.png or out.gif")
     ap.add_argument("--test", default="upload", choices=["upload", "freeze", "sensing"], help="which comparison")
     ap.add_argument("--demo", help="scripted demo: loop | rtos (80%% load + download at 4 s), "

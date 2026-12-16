@@ -1,0 +1,9 @@
+build-ws/
+firmware/build/
+**/STM32CubeIDE/Debug/
+**/STM32CubeIDE/Release/
+**/STM32CubeIDE/.settings/
+*.launch
+__pycache__/
+host/.venv/
+.omc/

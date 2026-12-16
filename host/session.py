@@ -29,7 +29,8 @@ class Session:
         self.heart = Heart(SCENARIOS[scenario], 0.0, seed=seed)
         self.markers = []          # (host_t, kind, board_t_us, extra_us)
         self.sent = deque(maxlen=200)     # (host_t, 'A' | 'V') heartbeats sent to the board
-        self.boot_t = 0.0          # host time of the board's last boot message
+        self.boot_t = 0.0
+        self.link_rtt = None          # host time of the board's last boot message
         self.counts_since = 0.0    # host time the outcome counters were last cleared
         self.pace_results = []     # (host_t, 'capture' | 'R-on-T' | 'no-capture')
         self.stats = {}            # latest T line from the board
@@ -37,7 +38,7 @@ class Session:
         self.bad_lines = 0
         self.stack_min = {}        # task -> lowest free stack words seen (S lines)
         self.cpu = {}              # CPU % per task (latest C line)
-        self.trace = deque(maxlen=6000)   # (board_us unwrapped, task id) per context switch
+        self.trace = deque(maxlen=30000)   # (board_us unwrapped, task id) per context switch
         self.task_names = {}       # task id -> name (N line)
         self._wrap = 0; self._last_raw = None
         self.board_sync = None     # (board_us unwrapped, host time) of the latest timestamped line
@@ -158,6 +159,21 @@ class Session:
             if new:
                 return new[0]
             time.sleep(0.005)
+        return None
+
+    def ping(self):
+        """Laptop -> board -> laptop round trip for a short command, in seconds (None if no reply)."""
+        with self.lock:
+            n = len(self.info)
+        t0 = self.now()
+        self._write(b"#cfg\n")
+        end = time.time() + 1.0
+        while time.time() < end:
+            with self.lock:
+                hit = [t for t, l in self.info[n:] if l.startswith("R")]
+            if hit:
+                return hit[0] - t0
+            time.sleep(0.002)
         return None
 
     def reset_counts(self):

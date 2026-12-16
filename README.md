@@ -58,10 +58,12 @@ An honest note: because beats are timestamped in the interrupt and handled befor
 ### The live monitor
 Built to be read by someone who has never seen a pacemaker:
 
-- **A verdict at the top**, in one sentence: "The pacemaker is doing its job" or "Problem: the heart went 2.4 s without a beat", with the reason.
-- **"Is it working?"**: six checks (no pauses, pulses on time, beats noticed quickly, no pulse at a dangerous moment, no wasted pulses, no freeze or reboot), each with the measured value.
-- **The patient's heart**: the ECG, plus what this patient needs and what a working pacemaker should do for them.
+- **A status at the top**, with the reason in one sentence: **Operational** (every check passes), **Degraded** (still pacing, but late or wasteful), **Not operational** (the heart went unprotected, e.g. "the heart went 2.4 s without a beat") or **Off**.
+- **Status card**: the same status, above six checks (no pauses, pulses on time, beats noticed quickly, no pulse at a dangerous moment, no wasted pulses, no freeze or reboot), each with the measured value.
+- **The patient's heart**: a drawing whose chambers squeeze on each beat (green when the heart started it, blue when a pulse did; the broken relay shows heart block), the ECG, and what this patient needs.
+- **Timing lanes under the ECG**, like the marker channel on a real pacemaker programmer: the moments a pulse would be dangerous, and the pacemaker's countdown. The countdown restarts when the heart beats and sends a pulse when it runs out. Its position comes from the board's own timestamps, and it continues past "now" to show when the next pulse is due.
 - **Inside the board**: a live diagram of how a heartbeat travels through the STM32, and what the CPU did, from the board's own trace.
+- **Response times**: how long each step took for the last beat and the last pulse, on a log scale with the 1 ms limit, and how late every pulse was over the last minute.
 
 Under FreeRTOS, the diagram shows the interrupt waking the pacing task, which interrupts whatever lower-priority job is running:
 
@@ -70,6 +72,39 @@ Under FreeRTOS, the diagram shows the interrupt waking the pacing task, which in
 In super-loop mode it becomes a ring of steps. The board marks which step the loop is in, so you can watch it sit in the 3 s download while a beat waits in the inbox and the pulse goes overdue:
 
 ![Monitor in super-loop mode: stuck in the ECG download, pulse overdue, heart paused for 2.4 s, verdict red](media/monitor_loop.png)
+
+### Side by side: FreeRTOS vs super-loop
+The monitor can run the same test twice on the board, once under FreeRTOS and once as a super-loop, and replay both recordings in sync (`viewer.py --compare out.gif --test upload|freeze|sensing`). The pacing code, patient and load are identical; only the software structure differs. All three were recorded on the NUCLEO-G474RE with the simulated heart.
+
+| Test | FreeRTOS | Super-loop |
+|---|---|---|
+| Heart block, 80 % load, 3 s download | every pulse on time, worst 10 µs late | heart went 2.4 s without a beat; worst pulse 67 ms late |
+| Heart block, 50 % load, analysis code freezes | pacing never stopped, worst 10 µs late; only the frozen task was restarted (1.1 s) | whole board froze; watchdog reboot after 4.1 s; heart went 2.4 s without a beat |
+| Healthy heart, 80 % load, 3 s download | all 12 beats noticed, each within 11 µs | missed 2 of 12 beats; one noticed 411 ms late |
+
+**1. A long job (the doctor's ECG download)**
+
+![Download test side by side](media/compare_download.gif)
+
+The super-loop runs one step at a time, so while the 3 s download runs, nothing else does, including the check for whether a pulse is due. The patient got no pulse and survived only on the heart's own 25/min backup rhythm. Under FreeRTOS the pacing task has the highest priority: the scheduler switches to it the moment its deadline arrives, in the middle of the download. The download takes longer (about 6 s instead of 3, because it shares the CPU with the analysis task), but no pulse waits for it.
+
+*Inference:* under a super-loop, the worst-case pacing delay equals the longest job anywhere in the loop, so adding any feature can break pacing. With preemptive priorities, pacing timing depends only on pacing code and interrupts.
+
+**2. A software bug (the analysis code gets stuck forever)**
+
+![Freeze test side by side](media/compare_freeze.gif)
+
+Under FreeRTOS only the analysis task is stuck. A monitor task sees that it stopped checking in and restarts just that task about 1 s later, while pacing carries on. In the super-loop, the stuck step is the whole program, so the only fix is the hardware watchdog rebooting the chip: about 4 s of hang plus restart, with no pulses.
+
+*Inference:* tasks isolate faults. A bug in a non-critical feature costs that feature, not the life-critical function. A super-loop can only recover by restarting everything.
+
+**3. A healthy heart during the download (sensing)**
+
+![Sensing test side by side](media/compare_sensing.gif)
+
+Pacing well also means hearing the heart, so as not to pulse on top of its own beats. Under FreeRTOS each beat's interrupt wakes the pacing task within about 11 µs, even mid-download. In the super-loop the interrupt can only leave a "beat pending" flag for the loop to pick up later. Several beats during one long step collapse into one flag, so beats are lost and the one that is seen is hundreds of ms stale. This heart was fine on its own, so no harm came of it. For an intermittent patient, the pacemaker's view of the heart would be wrong for 3 s.
+
+*Inference:* a slow loop does not just delay outputs, it loses inputs. Event-driven tasks with an interrupt per event keep every event and its exact time.
 
 The CPU view comes from a context-switch trace (FreeRTOS's `traceTASK_SWITCHED_IN` hook, plus step markers in the super-loop), sent about 75 times a second.
 
@@ -115,6 +150,8 @@ Only the Nucleo board is needed: USART2 over the ST-LINK USB at 921600 baud, LED
 | `firmware/pacemaker/Src/trace.c` | context-switch and loop-step trace for the monitor |
 | `firmware/tests/` | unit tests for `pacer.c` on the PC |
 | `host/heart.py` | simulated heart |
+| `host/visuals.py` | heart drawing, response times, side-by-side replay |
+| `host/theme.py` | colours, fonts and number format shared by the monitor views |
 | `host/viewer.py` | live monitor |
 
 ## Credits and licence
